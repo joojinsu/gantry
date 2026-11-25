@@ -9,25 +9,63 @@ body {
   margin: 0;
 }
 
-.shell {
-  max-width: 960px;
+.app-root {
+  max-width: 1280px;
   margin: 0 auto;
-  padding: 2rem;
+  padding: 1.25rem 1.5rem 3rem;
 }
 
-.header h1 {
-  margin: 0 0 0.25rem;
-  font-size: 1.75rem;
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  border-bottom: 1px solid #30363d;
+  padding-bottom: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.topbar h1 {
+  margin: 0;
+  font-size: 1.35rem;
 }
 
 .subtitle {
-  margin: 0 0 1.5rem;
+  margin: 0.25rem 0 0;
   color: #8b949e;
+  font-size: 0.875rem;
 }
 
-.grid {
+.topbar-controls {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.tabs {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.tab {
+  background: #161b22;
+  border: 1px solid #30363d;
+  color: #c9d1d9;
+  padding: 0.5rem 0.9rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tab.active {
+  background: #1f6feb;
+  border-color: #388bfd;
+  color: #ffffff;
+}
+
+.grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
   gap: 1rem;
 }
 
@@ -35,41 +73,170 @@ body {
   background: #161b22;
   border: 1px solid #30363d;
   border-radius: 8px;
-  padding: 1.25rem;
+  padding: 1rem 1.25rem;
 }
 
-.card.error {
+.banner {
+  padding: 0.65rem 0.9rem;
+  border-radius: 6px;
+  margin-bottom: 0.85rem;
+  border: 1px solid #30363d;
+}
+
+.banner.error {
+  background: #3d181a;
   border-color: #f85149;
 }
 
-dl {
-  display: grid;
-  grid-template-columns: 140px 1fr;
-  gap: 0.5rem 0.75rem;
-  margin: 0;
+.banner.notice {
+  background: #132a1d;
+  border-color: #3fb950;
 }
 
-dt {
-  color: #8b949e;
-  font-weight: 600;
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
 }
 
-dd {
-  margin: 0;
-  word-break: break-word;
-}
-
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
   font-size: 0.875rem;
 }
 
+input,
+select,
+textarea {
+  background: #0d1117;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  color: #e6edf3;
+  padding: 0.45rem 0.6rem;
+  font-family: inherit;
+}
+
 button {
-  margin-top: 0.75rem;
-  padding: 0.5rem 1rem;
+  padding: 0.45rem 0.85rem;
   border-radius: 6px;
   border: 1px solid #30363d;
   background: #21262d;
   color: #e6edf3;
   cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.link-btn {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0.2rem 0;
+}
+
+.list {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.list-item {
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 0.5rem 0.65rem;
+  background: #0d1117;
+}
+
+.list-item.selected {
+  border-color: #388bfd;
+}
+
+.badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: #21262d;
+  border: 1px solid #30363d;
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 0.35rem 0.65rem;
+}
+
+.kv dt {
+  color: #8b949e;
+  font-weight: 600;
+}
+
+.kv dd {
+  margin: 0;
+  word-break: break-word;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.row-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.diff-pre {
+  background: #0d1117;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 0.6rem;
+  overflow-x: auto;
+  font-size: 0.8rem;
+}
+
+.diag-box,
+.approval-box,
+.confirm-box {
+  margin-top: 0.75rem;
+  padding: 0.7rem;
+  border-radius: 6px;
+  border: 1px solid #30363d;
+  background: #0d1117;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.small {
+  font-size: 0.82rem;
+}
+
+.muted {
+  color: #8b949e;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
 }

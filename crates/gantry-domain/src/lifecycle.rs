@@ -234,15 +234,18 @@ impl ChangeRequestStatus {
         use ChangeRequestStatus::*;
         matches!(
             (self, next),
-            (Requested, Planning)
-                | (Planning, Planned)
-                | (Planned, Validating)
+            (Requested, Planning | Planned | Rejected)
+                | (Planning, Planned | Rejected)
+                | (Planned, Planning | Validating | Rejected)
                 | (Validating, ValidationFailed | PendingApproval)
-                | (ValidationFailed, Planning | Rejected)
-                | (PendingApproval, Approved | Rejected | Expired)
-                | (Approved, Applying)
+                | (ValidationFailed, Planning | Planned | Rejected)
+                | (
+                    PendingApproval,
+                    Planning | Planned | Approved | Rejected | Expired
+                )
+                | (Approved, Applying | Planning | Planned | Rejected | Expired)
                 | (Applying, StaleConflict | Applied | RolledBack)
-                | (StaleConflict, Planning)
+                | (StaleConflict, Planning | Planned | Rejected)
         )
     }
 

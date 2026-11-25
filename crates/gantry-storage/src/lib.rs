@@ -1,5 +1,6 @@
 pub mod config;
 pub mod migrations;
+pub mod repository;
 pub mod sqlite;
 
 pub use config::{DatabaseConfig, DEFAULT_BUSY_TIMEOUT_MS};

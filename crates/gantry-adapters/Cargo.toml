@@ -6,3 +6,11 @@ license.workspace = true
 
 [dependencies]
 gantry-app.workspace = true
+gantry-domain.workspace = true
+gantry-harness.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -14,7 +14,9 @@ tauri-build.workspace = true
 [dependencies]
 gantry-adapters.workspace = true
 gantry-app.workspace = true
+gantry-domain.workspace = true
 gantry-storage.workspace = true
+serde_json.workspace = true
 tauri.workspace = true
 
 [dev-dependencies]

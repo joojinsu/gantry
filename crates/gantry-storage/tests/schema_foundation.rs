@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use gantry_adapters::LocalFilesystemAdapter;
 use gantry_app::{PlatformApi, PlatformApp, RequestContext, StoragePort};
 use gantry_storage::{DatabaseConfig, SqliteStorage, CANONICAL_TABLES};
 use rusqlite::params;
@@ -39,9 +40,14 @@ fn fresh_migration_creates_all_20_canonical_tables_and_enables_wal_and_fk() {
     assert!(status.foreign_keys_enabled);
     assert!(status.quick_check_ok);
     assert_eq!(status.busy_timeout_ms, 5000);
-    assert_eq!(status.applied_migrations.len(), 1);
+    assert_eq!(status.applied_migrations.len(), 2);
     assert_eq!(status.applied_migrations[0].version, 1);
     assert_eq!(status.applied_migrations[0].name, "0001_initial_schema");
+    assert_eq!(status.applied_migrations[1].version, 2);
+    assert_eq!(
+        status.applied_migrations[1].name,
+        "0002_mission_02_harness_governance"
+    );
 
     // Verify every fresh connection enforces PRAGMA foreign_keys = ON.
     for _ in 0..3 {
@@ -82,7 +88,7 @@ fn reopening_migrated_database_is_idempotent_and_does_not_reapply_migrations() {
     .expect("reopen & migrate");
 
     let second_status = reopened.get_storage_status().expect("second status");
-    assert_eq!(second_status.applied_migrations.len(), 1);
+    assert_eq!(second_status.applied_migrations.len(), 2);
     assert_eq!(
         second_status.applied_migrations[0].applied_at,
         first_applied_at
@@ -315,8 +321,8 @@ fn rev06_change_request_rejects_drafting_and_enforces_unique_and_transaction_rol
         .expect("count");
     assert_eq!(remaining, 0, "transaction must have rolled back prj_temp");
 
-    // Verify PlatformApp wires cleanly over SqliteStorage.
-    let app = PlatformApp::new(Arc::new(storage));
+    // Verify PlatformApp wires cleanly over SqliteStorage + LocalFilesystemAdapter.
+    let app = PlatformApp::new(Arc::new(storage), Arc::new(LocalFilesystemAdapter::new()));
     let status = app
         .get_storage_status(&RequestContext::for_cli("integration-test"))
         .expect("app storage status");

@@ -8,6 +8,7 @@
 | MISSION-00-APPROVAL | APPROVED | 2026-11-25 | 아키텍처 최종 검토(`CONDITIONAL PASS`), ADR-0001~0006 `ACCEPTED`, OD-001~005 확정(`gantry-*`/SQLite), REV-04/07 Mission 01 필수 등록, 초기 Git 기준선 커밋 | `MISSION-00/architecture-review.md`, `MISSION-00/approval-record.md` |
 | MISSION-01 | BLOCKED | 2026-11-25 | Preflight 중단 — Rust(`rustc`/`cargo`/`rustup`) 및 MSVC C++ Build Tools 미설치(구현 미착수, 기준선 보존) | `MISSION-01/final-report.md` |
 | MISSION-01 (Re-run) | PASS | 2026-11-25 | 9개 `gantry-*` Cargo Workspace, Domain 상태기계, `rusqlite` 20-table 마이그레이션(`REV-02/03/04/06/07`), 공유 `PlatformApi` CLI+Tauri 2 쉘 완료(22/22 테스트, clippy/fmt/UI 빌드 통과) | `MISSION-01/final-report.md`, `MISSION-01/implementation-design.md` |
+| MISSION-02 | PASS | 2026-11-25 | Project Registry, Harness Core(TOML/MD+YAML), Change Governance(`GrantApproval`/`DenyApproval`), Windows Atomic Apply & 9단계 장애복구(`REV-08`), Governed Rollback(`REV-10`), Migration v2, CLI+Desktop GUI 완료(Rust 34/34 + UI 2/2, clippy/fmt/빌드 통과; 미커밋 대기) | `MISSION-02/final-report.md`, `MISSION-02/implementation-design.md` |
 
 ## 사용 규칙
 

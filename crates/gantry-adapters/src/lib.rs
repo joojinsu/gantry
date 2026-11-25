@@ -1,10 +1,13 @@
-//! Concrete local environment and OS adapters (Mission 01 scope).
-//! Full filesystem/Git, Tool sandbox, LLM Provider, and Language/Framework adapters belong to Mission 02+.
+//! Concrete local environment and filesystem adapters (Mission 01 + Mission 02).
+
+pub mod fs_adapter;
 
 use std::env;
 use std::path::PathBuf;
 
 use gantry_app::{AppError, AppResult};
+
+pub use fs_adapter::LocalFilesystemAdapter;
 
 /// Environment variable allowing explicit override of the local SQLite runtime DB path.
 pub const GANTRY_DB_PATH_ENV: &str = "GANTRY_DB_PATH";

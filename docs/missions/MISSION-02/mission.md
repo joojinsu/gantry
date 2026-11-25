@@ -1,0 +1,911 @@
+# Mission 02 — Project Registry, Harness Core & Change Governance
+
+- Mission ID: `MISSION-02`
+- Mission Name: Project Registry, Harness Core & Change Governance
+- Phase: Platform Foundation / Project and Harness Management
+- Working Mode: IMPLEMENTATION + TESTING + DOCUMENTATION
+- Status: NOT STARTED
+- Repository: `C:\projects_ai\gantry` (verify from the active repository; do not assume another path)
+- Prerequisite Baseline: Mission 00 approved; Mission 01 implementation committed as `5517914` (verify actual `HEAD` and working tree before work)
+- Architecture Basis: Mission 00 accepted ADR-0001 through ADR-0006 and resolved OD-001 through OD-005
+- Primary Language: Rust
+- Database: SQLite through the existing `gantry-storage` / `rusqlite` implementation
+- Desktop: Tauri 2 + React + TypeScript
+- Official crate prefix: `gantry-*`
+- Configuration formats: TOML for Manifest / Policy / Validator; Markdown + YAML Frontmatter for Skills and reference documents; Canonical JSON for Graph Definitions
+- Final Deliverables: Project Registry and Harness Core in the shared Rust Application layer, CLI and GUI workflows, safe Harness Change Governance, tests, implementation design record, final report, and updated project history
+
+---
+
+## 0. Mission Execution Rule
+
+This file is the detailed execution specification for Mission 02. Before implementation, the agent MUST read the repository's `AGENT_ENTRYPOINT.md` and follow its exact document-reading order and all repository-level rules. It MUST also read the applicable `WORK_PROTOCOL.md`, `docs/PROJECT_STATE.md`, Mission 00 accepted architecture documents and ADRs, Mission 00 review/approval records, Mission 01 mission specification, Mission 01 implementation design, Mission 01 final report, and the current Git state.
+
+Do not ask the user to paste previously recorded documents when they are available in the repository. Do not recreate or replace the Mission 00/01 history. Treat the repository documents and actual source code as the authoritative sources; this mission file defines the approved scope and gates.
+
+If any instruction in this mission conflicts with a higher-priority repository rule or an accepted ADR, stop and report the exact conflict. Do not silently choose one. If this mission's assumptions do not match the actual code, inspect the implementation and adapt within the accepted architecture; do not invent APIs, table columns, status names, or file paths.
+
+The agent must work only in the existing Gantry repository. Do not create a second project or a new repository.
+
+---
+
+## 1. Mission Objective
+
+Implement the first usable Project Registry and Project Harness management capability in Gantry. A user must be able to register and manage projects, inspect the project's Harness artifacts, validate the Harness configuration, request Harness changes, review a concrete plan and file diff, approve or reject the exact proposed change, apply an approved change safely, inspect its audit/history record, and create a rollback request.
+
+All core behavior MUST be implemented in Rust and exposed through the shared `gantry-app` Application API. Both `gantry-cli` and the Tauri Desktop GUI MUST call the same application services and contracts. Do not duplicate business logic in the CLI or TypeScript UI.
+
+Mission 02 builds on the Mission 01 foundation. It does not implement the Engineering Loop executor, Graph Runtime execution, general-purpose Agent Runtime, or full Tool Runtime. It must provide clean extension seams for those later missions without prematurely implementing them.
+
+### 1.1 User-visible completion outcome
+
+At the end of Mission 02, a user should be able to:
+
+1. Register a local project from the CLI or GUI.
+2. View, inspect, update, and archive a registered project.
+3. Scan and index supported Harness artifacts under the project boundary.
+4. Parse and validate the project's TOML Manifest, Policy, Validator definitions, and Markdown Skills with YAML Frontmatter.
+5. View Harness files and their validation/index status in the GUI.
+6. Submit a natural-language Harness change request through the CLI or GUI.
+7. Review a structured change plan, proposed file operations, and before/after diff.
+8. Run validation against the proposed change.
+9. Grant or deny approval for the exact hash-bound change request.
+10. Apply only an approved, still-current, policy-compliant change using the safe filesystem adapter.
+11. Inspect the change lifecycle, validation result, approval decision, apply outcome, and audit history.
+12. Create a rollback change request from an eligible previously applied change.
+
+Natural-language request intake and management are in scope. Actual LLM-generated plan construction is NOT to be faked: because the general Agent/Provider Runtime is scheduled for a later mission, Mission 02 must provide a stable planner port and a usable structured/manual plan path. The GUI and CLI must clearly show whether a plan was manually authored, generated by a future planner adapter, or imported. Do not label a manual/static plan as AI-generated. A future Agent Runtime must be able to implement the planner port without changing the Change Governance contract.
+
+---
+
+## 2. Approved Architecture Constraints
+
+The following decisions are fixed and MUST NOT be reopened in Mission 02:
+
+- Rust is the implementation language for core/domain/application/infrastructure behavior.
+- SQLite is the runtime database, using the existing WAL and connection configuration established in Mission 01.
+- Crate prefix is `gantry-*`.
+- Existing nine-package Cargo Workspace is the baseline: `gantry-domain`, `gantry-harness`, `gantry-graph`, `gantry-loop`, `gantry-app`, `gantry-storage`, `gantry-adapters`, `gantry-cli`, and `gantry-desktop`.
+- CLI and GUI are peer interfaces over the same Rust Application layer.
+- Tauri is a thin desktop shell; the UI must not access SQLite or implement business rules.
+- Harness configuration Source of Truth is the project filesystem / Git. SQLite stores runtime state, project registry metadata, and derived indexes/snapshots; it must not become a second competing source of truth for editable Harness files.
+- Manifest / Policy / Validator formats are TOML.
+- Skill and reference documents use Markdown with YAML Frontmatter.
+- Graph Definitions use Canonical JSON. Graph execution is not implemented in this mission.
+- Harness change governance follows the approved sequence: Request → Plan / Impact → Diff → Validate → Hash-bound Approval → Atomic Apply → Audit.
+- Approval commands use the canonical names `GrantApproval` and `DenyApproval` (REV-02).
+- `ChangeRequestStatus` must not reintroduce `Drafting`; use the status model already present in `gantry-domain` and accepted Mission 00 design (REV-06).
+- `execution_journal` already supports GraphRun and HarnessChange scopes; use its actual schema and existing invariants rather than creating a parallel journal.
+- The Mission 00 and Mission 01 Git history is immutable. Do not amend, reset, rebase, or rewrite those commits.
+
+### 2.1 Crate responsibility
+
+Use the existing crates unless code inspection proves a narrowly scoped addition is necessary and the addition is documented:
+
+- `gantry-domain`: typed IDs, project/harness/change domain entities, lifecycle and invariant rules. No database, filesystem, Tauri, or CLI dependencies.
+- `gantry-harness`: Manifest / Policy / Validator / Skill data types, parsers, validation contracts, Harness artifact model, and change-plan domain structures where appropriate.
+- `gantry-app`: commands, queries, application services, ports, request context, and error mapping shared by CLI and GUI.
+- `gantry-storage`: SQLite implementations of existing ports, additive migrations if needed, queries/transactions.
+- `gantry-adapters`: filesystem/path safety and atomic-apply adapter implementations behind application/domain-facing contracts.
+- `gantry-cli`: command-line argument parsing and presentation only; call `gantry-app`.
+- `gantry-desktop`: Tauri commands/events and React views; call the same `gantry-app` service contracts.
+- `gantry-graph` and `gantry-loop`: do not expand execution behavior in Mission 02. Add only the smallest compatible type/port integration if a real dependency requires it; document why.
+
+Keep the dependency graph acyclic. Never make `gantry-app` depend directly on `gantry-storage`, `gantry-adapters`, Tauri, or UI code. Infrastructure implementations must depend inward on contracts, not the reverse.
+
+---
+
+## 3. Mandatory Preflight and Baseline Gate
+
+Before changing any file:
+
+1. Read `AGENT_ENTRYPOINT.md` and follow its reading order exactly.
+2. Read the repository work protocol and current `docs/PROJECT_STATE.md`.
+3. Read accepted ADR-0001 through ADR-0006 and the Mission 00 `architecture-review.md` / `approval-record.md`.
+4. Read `docs/missions/MISSION-01/mission.md`, `docs/history/MISSION-01/implementation-design.md`, and `docs/history/MISSION-01/final-report.md`.
+5. Inspect the actual source tree and current definitions in all relevant crates.
+6. Inspect `migrations/0001_initial_schema.sql`, the migration runner, and the actual SQLite table/index/constraint definitions. Do not rely solely on the reported 20-table summary.
+7. Run and record `git status --short --untracked-files=all`, `git log -3 --oneline`, and current branch / remote tracking information. Confirm `HEAD` contains Mission 01 commit `5517914` or a descendant and that the working tree is clean. If not, stop and report; do not overwrite or discard user work.
+8. Record the actual Rust, Cargo, Node, npm, and platform versions needed by the work. Do not reinstall or alter toolchains without user approval.
+9. Confirm the actual GUI source layout (`apps/desktop/src-tauri` and `apps/desktop/ui`) before planning changes.
+
+### 3.1 Preflight stop conditions
+
+Stop with `BLOCKED` and do not modify files if:
+
+- The repository is not the Gantry repository.
+- Mission 00 or Mission 01 baseline cannot be identified.
+- The working tree contains unexplained user changes or untracked files that conflict with the intended work.
+- Existing schema or code materially contradicts the accepted architecture and safe migration requires a decision beyond this mission.
+- A required protected path or approval rule cannot be enforced.
+- The repository work protocol forbids a required operation.
+
+Do not run `git clean`, `git reset --hard`, `git checkout`, `git restore`, or any destructive cleanup command.
+
+---
+
+## 4. Project Registry
+
+Implement Project Registry operations through the shared Application layer and expose them in both CLI and GUI.
+
+### 4.1 Required capabilities
+
+- Register a project using an existing local directory.
+- List registered projects with stable pagination/order where appropriate.
+- Retrieve project details by typed `ProjectId`.
+- Update mutable project metadata without silently changing the registered root.
+- Archive and, if accepted domain policy permits, reactivate a project. Do not hard-delete projects that own history.
+- Detect an already-registered root path and return a stable conflict error rather than creating a duplicate.
+- Show project availability / root-path status without treating a temporarily unavailable path as permission to delete its registry record.
+- Display detected or configured adapter profile/capabilities as metadata. Do not execute project build/test commands merely by registering or scanning a project.
+
+### 4.2 Root path rules
+
+- Normalize and canonicalize the root path using platform-aware logic before registration.
+- On Windows, account for path separator normalization and case-insensitive comparison where the filesystem semantics require it. Do not use a naive lowercase conversion as the only canonicalization rule.
+- Reject non-existent roots, files supplied where a directory is required, and paths that cannot be safely resolved.
+- Store a normalized, stable root representation; preserve a display form separately if required by the existing schema/domain model.
+- Enforce unique root registration in both application logic and the database constraint already established in Mission 01.
+- Do not silently follow a root symlink/reparse point outside the explicitly selected project boundary. Define and test the policy for root symlinks and child symlinks/reparse points.
+- Never allow `..`, absolute-path injection, drive-prefix changes, UNC path escapes, alternate data stream tricks, or path separator confusion to escape the project root.
+- Return a typed, actionable error for path conflicts, invalid roots, permission errors, and inaccessible projects.
+
+### 4.3 Suggested CLI commands
+
+Use the existing Clap conventions and actual `PlatformApi` naming patterns. The command names below are design targets; reconcile them with existing code and document final names before implementation:
+
+- `gantry project register <path>`
+- `gantry project list [--json]`
+- `gantry project show <project-id> [--json]`
+- `gantry project update <project-id> ...`
+- `gantry project archive <project-id>`
+- `gantry project scan <project-id>`
+
+All commands must call the shared Application API. JSON output must use stable DTOs and must not expose secrets or internal filesystem data beyond the user's authorized project scope.
+
+---
+
+## 5. Harness Core and Artifact Model
+
+Implement a usable, versioned Harness artifact model in `gantry-harness`.
+
+### 5.1 Artifact classes
+
+At minimum, recognize and classify:
+
+- Harness Manifest (TOML)
+- Policy definitions (TOML)
+- Validator definitions (TOML)
+- Skills (Markdown + YAML Frontmatter)
+- Reference documents (Markdown; Frontmatter optional only where the accepted architecture allows it)
+
+Do not classify arbitrary files as executable Harness instructions. Unknown files should be ignored or indexed as unsupported metadata according to an explicit rule; they must never be executed because they were discovered by scanning.
+
+### 5.2 Manifest and default layout
+
+Mission 00 fixed the data formats but did not necessarily fix every filename or directory name. Inspect all accepted architecture documents and Mission 01 code for an existing naming convention first. If no canonical layout is defined, propose one compact default layout and record it in a Mission 02 ADR/decision record before implementation. Do not invent multiple competing layouts.
+
+The layout must:
+
+- Be project-relative and stay within the registered project root.
+- Include an explicit schema/version field for the Manifest.
+- Define project identity/reference without duplicating the authoritative registry ID unnecessarily.
+- Declare adapter profile/capabilities and Harness artifact locations using validated relative paths.
+- Support versioned Skill, Policy, and Validator artifacts.
+- Allow future additions without breaking old manifests.
+- Be deterministic to scan and index.
+
+### 5.3 Parser requirements
+
+- Parse TOML Manifest / Policy / Validator files with typed Rust structures and explicit schema versions.
+- Parse Markdown Skill files with YAML Frontmatter, separating metadata from body content.
+- Validate required fields, supported versions, identifier formats, duplicate IDs, invalid relative paths, and invalid references.
+- Produce structured diagnostics with artifact path, line/column when available, stable diagnostic code, severity, and actionable message.
+- Fail closed for malformed or unsupported schema versions. Do not silently drop unknown security-sensitive fields.
+- Keep parsing separate from execution. A parsed Policy or Skill is data until a later authorized runtime consumes it.
+- Preserve original source bytes when displaying/editing artifacts; avoid gratuitous reformatting.
+- Add round-trip or stability tests where serialization is supported.
+
+### 5.4 Scan and index behavior
+
+A project scan must:
+
+1. Resolve the registered root safely.
+2. Enumerate only configured Harness locations and explicitly permitted file patterns.
+3. Apply the path/symlink/reparse policy.
+4. Classify supported artifact files.
+5. Compute SHA-256 for each indexed artifact.
+6. Parse and validate supported artifacts.
+7. Produce an immutable scan result with counts and diagnostics.
+8. Update SQLite derived index/snapshot metadata transactionally only after a complete scan result is available.
+9. Preserve the last known good index if the scan fails or is cancelled.
+10. Record scan time, source root identity, manifest version/hash, artifact hashes, and scan result status.
+
+Do not store the full content of editable files in SQLite as a competing Source of Truth. Store derived metadata and hashes; use the filesystem/Git for content. If the existing schema needs additional metadata, use an additive migration and justify each change.
+
+### 5.5 Harness snapshot semantics
+
+Inspect the existing `harness_snapshots` schema and accepted storage model. Define precisely whether a snapshot represents a scan/index version, a source-control revision, or a content-hash manifest. Do not claim it is a restorable full backup unless all required bytes are actually retained. Snapshots must be immutable records with deterministic identity/content references and must never be silently rewritten.
+
+---
+
+## 6. Harness Validation
+
+Implement deterministic validation for the artifact classes in scope.
+
+### 6.1 Required validation layers
+
+- Filesystem/path safety validation.
+- Manifest schema and version validation.
+- Policy schema validation.
+- Validator definition schema validation.
+- Skill Frontmatter validation.
+- Unique artifact ID and path validation.
+- Relative reference resolution and missing-reference detection.
+- Adapter capability compatibility validation.
+- Duplicate/conflicting artifact detection.
+- Protected-path and policy-weakening detection for proposed changes.
+
+### 6.2 Validation output
+
+Use the existing `validation_reports` and related domain/storage contracts where appropriate. The application response must include:
+
+- Validation run/report ID.
+- Scope (scan, Harness baseline, or proposed change).
+- Overall result (`Pass`, `Warn`, or `Fail`, consistent with the existing schema).
+- Structured diagnostics.
+- Artifact paths and diagnostic codes.
+- Content hash/snapshot/change-request binding.
+- Start/completion timestamps.
+
+A validation result must be tied to the exact content hashes it checked. Any changed artifact invalidates the corresponding prior validation result for approval/apply purposes.
+
+Do not create a general code-test execution engine in Mission 02. Validator definitions in this mission are configuration/data and deterministic Harness validators only. Project build/test execution and Graph-based validation orchestration belong to later missions unless an accepted Mission 00 contract explicitly requires a narrow existing hook.
+
+---
+
+## 7. Harness Change Request and Planning
+
+Implement the Change Request workflow using the existing domain and SQLite structures. Before coding, inspect actual `ChangeRequestStatus`, `ApprovalRequestStatus`, `ApprovalMode`, `JournalScope`, and related commands/constraints. Preserve accepted states and invariants.
+
+### 7.1 Request intake
+
+A request contains at least:
+
+- Typed change request ID.
+- Project ID.
+- User's original natural-language request text.
+- Request origin/source (CLI, GUI, or future planner).
+- Creation time and request actor/context.
+- Base Harness snapshot/content identity.
+- Current lifecycle status.
+- Correlation/request ID.
+
+Store the request safely. Do not treat the natural-language text itself as executable instructions for the local machine.
+
+### 7.2 Planner seam and honesty requirement
+
+Add a `ChangePlannerPort` or equivalent application-facing abstraction only if the current architecture does not already provide an appropriate seam.
+
+Mission 02 must support a structured/manual plan so the workflow is usable before the full Agent Runtime exists. A plan consists of explicit file operations and content proposals. The UI must label the plan origin honestly (for example, `Manual`, `Imported`, or `PlannerAdapter`). Do not fabricate AI output, call an unconfigured external service, or store API keys in SQLite.
+
+The port must allow a future Agent/Provider adapter to produce a plan without bypassing path policy, validation, approval, diff, or apply controls. A future planner is not allowed to apply changes directly.
+
+### 7.3 Change plan structure
+
+Each planned operation must specify:
+
+- Operation kind: `Create`, `Modify`, or `Delete`.
+- Project-relative target path.
+- Expected current state (`Absent` or current SHA-256).
+- Proposed new content/hash for Create/Modify, or expected existing hash for Delete.
+- Explicit protected-path classification.
+- Reason/rationale.
+- Operation order/dependencies when order matters.
+- Diff representation for text files; binary changes must be clearly identified and require explicit handling.
+
+Reject duplicate targets, ambiguous operations, paths outside the project root, unsupported file types, oversized payloads, and plans that attempt to weaken or disable the policy protecting their own application.
+
+### 7.4 Plan lifecycle
+
+Use the accepted `ChangeRequestStatus` lifecycle. The intended logical sequence is:
+
+`Requested → Planning → Planned → Validating → AwaitingApproval → Approved → Applying → Applied`
+
+with appropriate existing failure/rejection/cancellation/rollback states. This is a conceptual flow, not permission to add statuses blindly. If the actual enum or accepted architecture differs, map the flow to the existing model and record any necessary additive domain decision. `Drafting` must remain excluded (REV-06).
+
+---
+
+## 8. Diff, Validation, Approval, and Apply Governance
+
+This is the central safety boundary of Mission 02.
+
+### 8.1 Diff generation
+
+- Generate a deterministic diff from the exact base bytes and proposed bytes.
+- Show Create / Modify / Delete separately.
+- Show old/new hashes and sizes.
+- Show project-relative paths only.
+- Escape/control terminal and UI output; never interpret file content as HTML or executable markup.
+- For binary files, do not show misleading text diffs; require explicit supported handling or reject the operation.
+- Bind the diff to the immutable plan version/hash.
+
+### 8.2 Validation gate
+
+Before approval:
+
+- Validate the current Harness baseline.
+- Validate the proposed complete Harness state (not only each changed file independently).
+- Re-check path containment and protected-path policy.
+- Detect policy weakening, self-approval bypasses, changes to approval configuration, and changes that disable validators.
+- Confirm every operation's expected current hash/state still matches the registered base snapshot.
+- Bind validation output to the exact plan hash and proposed artifact hashes.
+
+A `Fail` validation result MUST prevent approval/apply. A `Warn` result must be represented explicitly and handled according to the accepted approval policy; never silently convert warnings to pass.
+
+### 8.3 Approval
+
+Use canonical `GrantApproval` / `DenyApproval` Application commands (REV-02).
+
+Approval MUST bind to:
+
+- The exact Change Request ID and plan version.
+- Exact plan hash and ordered operation list.
+- Base Harness snapshot identity.
+- Exact proposed content hashes.
+- Validation report ID/hash.
+- Approval scope and actor.
+- Expiry/revocation policy if supported by the accepted model.
+
+Any change to the plan, operation order, base file state, proposed content, or relevant policy invalidates the approval and requires re-validation and new approval.
+
+The agent or planner must never approve its own proposed change. Do not create an implicit approval path for an `ExplicitGate` request. `DirectUserCommit` must follow the distinct semantics already defined in Mission 00 / Mission 01 and must still produce the required immutable audit/approval evidence.
+
+### 8.4 Apply authorization check
+
+Immediately before apply, re-check:
+
+- Approval is valid, not revoked/expired, and bound to the exact current plan hash.
+- The base snapshot and all target file hashes/states still match.
+- The project's current path and policy remain valid.
+- No other process holds a conflicting project/Harness execution lock.
+- The change request is in an allowed applying state.
+- The idempotency key / execution journal state does not indicate a completed or ambiguous prior apply.
+
+Fail closed on any mismatch. Never "best effort" apply only some unrelated subset of a multi-file plan without recording and entering a safe recoverable state.
+
+---
+
+## 9. Filesystem Adapter and Windows Atomic Apply (REV-08)
+
+Implement the filesystem operations behind `gantry-adapters` contracts, with all policy decisions made or authorized by the Application/domain layer. Inspect existing adapter boundaries before adding traits or dependencies.
+
+### 9.1 Supported operations
+
+Support Create, Modify, and Delete as distinct operations with explicit rollback metadata.
+
+- Create: stage the new file; apply only if the destination is still absent; rollback removes it only if its current hash still equals the exact content created by this transaction.
+- Modify: preserve a byte-exact backup of the old file; stage and flush the new file on the same volume; replace using a platform-appropriate safe operation; rollback restores the backup only if current content still matches the transaction's applied hash or another explicitly verified state.
+- Delete: preserve a byte-exact backup and required metadata before removal; rollback restores only when the target is absent and the restoration path remains safe.
+
+### 9.2 Crash consistency and multi-file behavior
+
+Do not claim that a series of filesystem renames is inherently atomic as a whole. Implement transaction-like multi-file safety through:
+
+1. Preflight validation of every operation.
+2. Durable staging and backup preparation.
+3. Durable `ApplyIntent` / per-operation journal records using the existing `JournalScope::HarnessChange` path.
+4. A documented apply order.
+5. Per-file atomic replacement where the platform supports it.
+6. Completion records and final content-hash verification.
+7. Reverse-order rollback or an explicit `NeedsIntervention` state if safe rollback cannot be proven.
+
+Define behavior for process termination between every significant step. Recovery must be idempotent and must not overwrite unexpected user edits made after a crash.
+
+### 9.3 Windows-specific requirements
+
+The implementation must explicitly handle and test:
+
+- Same-volume staging to avoid cross-volume rename assumptions.
+- Windows replacement/rename semantics for existing destinations.
+- Open-file handles from editors, antivirus, indexers, and other processes.
+- Bounded retry/backoff for transient sharing violations; no infinite retry.
+- File and directory metadata/permissions to the degree required by the accepted policy.
+- Reparse points/symlinks and path containment checks.
+- Unicode paths and long paths to the degree supported by the product/toolchain.
+- Crash recovery after temp creation, backup creation, destination replacement, and deletion.
+
+If Windows cannot safely complete an operation because a handle or filesystem condition prevents it, stop with an actionable error and preserve enough journal/backup state for recovery. Never delete the only backup as a cleanup shortcut.
+
+### 9.4 Failure and intervention behavior
+
+- A failure before any target mutation should return the request to a safe retryable state or mark it failed according to the existing state machine.
+- A failure after partial mutation must trigger verified reverse-order rollback.
+- If rollback cannot be proven safe, mark the execution/change as requiring intervention using the existing domain and recovery model. Do not invent a second status system.
+- Persist enough journal detail to identify operation, source/target, old/new hashes, staging/backup paths, sequence, and outcome. Sensitive absolute paths must not be exposed to unauthorized callers.
+- Provide an explicit recovery inspection command/query; automatic recovery may only run when its action is deterministic and proven safe.
+
+---
+
+## 10. Rollback Change Request (REV-10)
+
+Add the canonical `CreateRollbackChangeRequest` Application command (or an exact equivalent documented mapping) and expose it to CLI and GUI.
+
+A rollback is a new governed Change Request, not an untracked direct filesystem restore.
+
+Requirements:
+
+- Select a previously applied change request and its immutable apply record.
+- Verify the current target files still match the state produced by that change, or identify conflicts.
+- Construct inverse operations (Create↔Delete; Modify restores captured old bytes) from verified backups/content references.
+- Display a new diff and validation report.
+- Require the normal approval policy; do not bypass approval because the intent is rollback.
+- Apply through the same atomic/journaled filesystem adapter.
+- Link the rollback request to the original request and write audit events for both.
+- If required old bytes are unavailable or current files have diverged, refuse automatic rollback and create a conflict/intervention report instead.
+
+Do not claim rollback support for data that was never backed up or whose integrity cannot be verified.
+
+---
+
+## 11. SQLite and Migration Requirements
+
+Mission 01 established 20 canonical tables in `migrations/0001_initial_schema.sql`. Treat that migration as immutable once committed.
+
+Before changing schema, inspect the actual existing columns, constraints, indexes, and all SQL queries. Do not create a new table merely because the mission description names an existing logical entity.
+
+### 11.1 Expected existing tables to reuse
+
+At minimum inspect and reuse as appropriate:
+
+- `projects`
+- `harness_snapshots`
+- `harness_artifact_index`
+- `harness_change_requests`
+- `change_request_items`
+- `validation_reports`
+- `approval_requests`
+- `approval_decisions`
+- `audit_events`
+- `execution_locks`
+- `execution_journal`
+- `idempotency_keys`
+- `event_stream`
+
+Use the actual schema as authoritative; the list is not a substitute for inspection.
+
+### 11.2 Migration rules
+
+- Add a new versioned migration (expected next version `0002_...` only if schema changes are genuinely required).
+- Never edit or reorder `0001_initial_schema.sql` after the Mission 01 commit.
+- Use the existing checksum-verified, transactional migration runner.
+- Test both a fresh database applying all migrations and an upgrade from a database created at Mission 01 schema v1.
+- Verify foreign keys, CHECK constraints, uniqueness, indexes, WAL behavior, and migration idempotency.
+- Any new schema element must have a documented owner, invariant, index/query justification, and test.
+- Do not store API keys, passwords, tokens, or secret values in SQLite or project TOML.
+- Store only opaque `secret_ref` identifiers where later provider configuration requires them; actual OS credential-store integration is deferred unless already supported by an accepted interface.
+
+### 11.3 Source-of-truth rules
+
+- Project Harness files: filesystem / Git.
+- Project registry identity and runtime metadata: SQLite.
+- Artifact index and scan result: derived SQLite records, reproducible from files.
+- Change request, plans, approvals, journals, audit and recovery metadata: SQLite.
+- Staged proposed content and backups: controlled filesystem storage with recorded hashes and lifecycle; define retention and cleanup only after verifying recovery requirements.
+
+Every persisted plan or approval must reference content hashes, not rely solely on mutable file paths.
+
+---
+
+## 12. Shared Application API and CLI
+
+All functions below must be represented as shared Application Commands / Queries, or as documented equivalents matching the existing `PlatformApi` design. The exact Rust type names must follow repository naming conventions and remain serializable for Tauri/IPC evolution.
+
+### 12.1 Project commands / queries
+
+- RegisterProject
+- ListProjects
+- GetProject
+- UpdateProjectMetadata
+- ArchiveProject
+- ScanProjectHarness
+
+### 12.2 Harness commands / queries
+
+- GetHarnessOverview
+- ListHarnessArtifacts
+- GetHarnessArtifact
+- ValidateHarness
+- GetHarnessSnapshot
+- CompareHarnessSnapshots (if the existing snapshot model supports meaningful comparison)
+
+### 12.3 Change governance commands / queries
+
+- CreateHarnessChangeRequest
+- GetHarnessChangeRequest
+- ListHarnessChangeRequests
+- CreateOrUpdateChangePlan (or separate create/update commands consistent with immutability rules)
+- GetChangePlanDiff
+- ValidateHarnessChangeRequest
+- GrantApproval
+- DenyApproval
+- ApplyApprovedHarnessChange
+- CreateRollbackChangeRequest
+- GetChangeApplyStatus
+- InspectHarnessRecovery
+
+### 12.4 CLI command groups
+
+Provide concise, discoverable CLI groups. Suggested shape (adjust names to current Clap conventions and document final help output):
+
+- `gantry project ...`
+- `gantry harness ...`
+- `gantry change ...`
+- `gantry approval ...`
+
+At minimum support project register/list/show/scan; Harness overview/artifacts/validate; change request create/show/list/plan/diff/validate/apply/rollback; approval grant/deny; and recovery inspection. Commands must print stable human-readable output and optional machine-readable JSON where useful. They must not bypass the same Application layer used by Desktop.
+
+Implement clear exit codes for validation failures, policy/approval denials, conflicts, and operational errors. Do not print secrets.
+
+---
+
+## 13. Desktop GUI Requirements
+
+The GUI is a first-class interface, not a static demo page. Implement the Mission 02 Project and Harness workflows in the existing Tauri + React application.
+
+### 13.1 Project Registry UI
+
+- Project list with name, root, status, last scan, and Harness health.
+- Register Project dialog with path selection or explicit path entry, validation, duplicate detection, and clear error display.
+- Project detail view with metadata, root availability, adapter profile/capabilities, and scan action.
+- Archive action with confirmation and clear explanation that history is preserved.
+
+### 13.2 Harness Workspace UI
+
+- Harness overview: manifest status, artifact counts, latest scan, validation status.
+- Artifact tree/list grouped by Manifest, Policy, Validator, Skill, and Reference Document.
+- Artifact detail/editor view with source text, parsed metadata, diagnostics, and content hash.
+- Create/edit operations must go through the shared Application API and filesystem governance rules; do not let the React UI write files directly.
+- Unsupported or malformed artifacts must remain inspectable as source text with clear diagnostics; do not silently omit them.
+
+### 13.3 Change Request Workspace UI
+
+- Natural-language request input.
+- Request origin/planner status clearly shown.
+- Structured plan editor for manual plans until Agent Runtime is available.
+- File operation list with Create/Modify/Delete and project-relative paths.
+- Diff viewer with old/new content and hashes.
+- Validation panel with Pass/Warn/Fail diagnostics.
+- Approval panel showing exact plan hash, validation reference, approval scope and current status.
+- Apply progress/result and recovery/intervention status.
+- Rollback action that creates a new governed request, never a direct untracked restore.
+- History view linking original request, approval, apply journal, rollback, and audit events.
+
+### 13.4 GUI interaction and event rules
+
+- All reads and writes go through Tauri commands backed by the shared Application layer.
+- Use Tauri events or the existing event abstraction for long-running scan/apply status; do not poll the filesystem independently from React to infer authoritative state.
+- Handle loading, empty, success, validation error, permission denied, conflict, cancelled, and recovery-required states.
+- UI must not claim an action succeeded until the backend confirms success.
+- Disable approval/apply actions when preconditions are not met, but enforce all rules again in Rust; UI disabling is not a security boundary.
+- No secret values in UI state, logs, event payloads, screenshots, or SQLite.
+- Accessibility: keyboard-operable primary workflows, clear focus, labels, and readable diff/diagnostic presentation.
+
+### 13.5 Explicitly deferred GUI scope
+
+Do not build the full Agent Manager, Graph Studio, Loop Monitor, provider credential editor, or remote engine configuration UI in Mission 02. Do not store or request real provider secrets. A Project/Adapter profile view may show non-secret capability metadata and opaque `secret_ref` presence only. Full Keychain / OS credential configuration is deferred to the later provider/settings mission (REV-10 follow-up).
+
+---
+
+## 14. Audit, Events, and Observability
+
+Record auditable lifecycle transitions for at least:
+
+- Project registered / metadata updated / archived.
+- Harness scan started / completed / failed.
+- Harness validation completed.
+- Change request created / planned / modified / rejected / cancelled.
+- Diff generated and plan hash fixed.
+- Approval granted / denied / invalidated.
+- Apply intent / per-operation outcome / apply complete / apply failed.
+- Rollback request created / approved / applied / blocked.
+- Recovery inspection / intervention required / recovery completed.
+
+Use existing `audit_events`, `event_stream`, and `execution_journal` structures where appropriate. Do not log raw secret data or unrestricted file contents. Include correlation IDs so the UI can trace a request across scan, plan, validation, approval, apply, rollback, and audit records.
+
+Events are notifications, not the source of truth. On reconnect/restart the UI must query persisted state and may use an event cursor to resume updates if the current Application contract supports it.
+
+---
+
+## 15. Security and Threat Model Requirements
+
+Explicitly analyze and test these threats:
+
+- Path traversal and absolute path injection.
+- Windows drive/UNC path escape and path normalization mismatch.
+- Symlink/reparse-point escape.
+- TOCTOU between scan, approval, and apply.
+- Concurrent change requests modifying the same project/file.
+- Stale or replayed approval.
+- Plan tampering after approval.
+- Policy weakening or validator disabling within the proposed change.
+- Untrusted Markdown/HTML content rendered unsafely in the GUI.
+- Malformed TOML/YAML/oversized input causing resource exhaustion.
+- Backup/staging path exposure or tampering.
+- Crash during multi-file apply and during rollback.
+- Unauthorized access to another registered project.
+- Secret leakage through logs, errors, events, or persisted requests.
+
+Use bounded file sizes, bounded artifact counts/depths, bounded retry/backoff, and clear cancellation points. Fail closed when integrity or containment cannot be proven.
+
+---
+
+## 16. Testing Requirements
+
+Tests must be deterministic, automated where possible, and isolated in temporary directories and temporary SQLite databases. Do not modify the developer's real project files during tests.
+
+### 16.1 Domain and parser tests
+
+- Project lifecycle and duplicate registration invariants.
+- Manifest valid/invalid/unsupported-version cases.
+- Policy and Validator TOML parsing and diagnostics.
+- Skill Frontmatter parsing, malformed YAML, missing metadata, body preservation.
+- Duplicate IDs, duplicate paths, invalid references, unsupported artifact types.
+- Change request lifecycle and REV-06 `Drafting` exclusion.
+- Plan hash determinism and invalidation after plan mutation.
+- Rollback inverse operation construction and conflict behavior.
+
+### 16.2 Filesystem and security tests
+
+- Create / Modify / Delete success.
+- Exact old/new content and hash verification.
+- Create conflict when destination appears after planning.
+- Modify/Delete conflict when source hash changes after approval.
+- Path traversal, absolute paths, drive changes, UNC path, alternate separator and Unicode path cases.
+- Symlink/reparse escape behavior on supported platforms; skip only with explicit reason when the environment cannot create the relevant object.
+- Protected paths and policy weakening rejection.
+- Concurrent change lock conflict.
+- Bounded Windows sharing-violation retry behavior where runnable.
+
+### 16.3 Crash/recovery fault-injection tests
+
+Inject failures after each durable boundary, at minimum:
+
+1. Before staging.
+2. After staging new file.
+3. After backup creation.
+4. After ApplyIntent journal write.
+5. After first operation in a multi-file plan.
+6. After destination replacement but before operation completion record.
+7. After delete but before completion record.
+8. During reverse-order rollback.
+9. During rollback completion/journal finalization.
+
+Verify that recovery is idempotent, never overwrites unrecognized user changes, preserves backups when uncertain, and moves to the existing intervention state when safety cannot be proven.
+
+### 16.4 SQLite tests
+
+- Fresh DB migration through latest version.
+- Upgrade from Mission 01 v1 database.
+- Migration checksum/idempotency.
+- Foreign-key and CHECK constraints.
+- Unique project roots and artifact indexes.
+- Transaction rollback on partial operation failure.
+- Journal and audit correlation.
+- Concurrent project scans/change requests and lock enforcement.
+
+### 16.5 CLI / GUI tests
+
+- CLI commands call shared Application service behavior.
+- JSON output stability for core DTOs.
+- Desktop Tauri commands use the same service path; no UI-side database access.
+- Frontend typecheck and production build.
+- UI tests for project registration, artifact diagnostics, plan/diff, approval gating, apply result, and rollback request.
+- Manual Windows Desktop smoke test: launch the app, register a disposable sample project, scan it, inspect an artifact, create a test change request, view diff, and verify approval/apply gating. Do not apply to the actual Gantry repository as a test target.
+
+### 16.6 Required validation commands
+
+At minimum run the repository-appropriate equivalents of:
+
+- `cargo fmt --all -- --check`
+- `cargo check --workspace --all-targets`
+- `cargo test --workspace`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo build -p gantry-cli`
+- `cargo build -p gantry-desktop`
+- `npm --prefix apps/desktop/ui run build`
+- `cargo tree --workspace --depth 1`
+- CLI smoke tests against a temporary database
+
+Add targeted tests and commands for migrations, parsers, filesystem safety, fault injection, and change governance. Report every command, exit code, and test count. Do not claim a manual GUI smoke test was performed unless it actually was.
+
+---
+
+## 17. Mission 00 Review Findings Tracking
+
+Preserve and explicitly track all findings from `docs/history/MISSION-00/architecture-review.md`.
+
+### 17.1 Mission 02 findings to implement or resolve
+
+- `REV-02`: canonical `GrantApproval` / `DenyApproval` mapping in CLI and GUI.
+- `REV-06`: lifecycle uses the approved status names; `Drafting` remains absent; distinguish `DirectUserCommit` and `ExplicitGate` evidence.
+- `REV-08`: Windows Create/Modify/Delete staging, backup, apply, retry, and reverse-order rollback semantics.
+- `REV-10`: `CreateRollbackChangeRequest` command and rollback workflow; Project/Adapter configuration view as in-scope, but full secret/Keychain settings UI remains deferred.
+
+### 17.2 Findings to preserve for later missions
+
+- `REV-01`: Loop Validating vs `ValidatorNode` single execution path — Mission 03/04.
+- `REV-05`: Embedded/Local Engine singleton lease and handoff — Mission 05.
+- `REV-09`: safe DecisionNode predicate grammar and token budget state transition — Graph Runtime mission.
+
+Do not mark deferred findings resolved merely because they are mentioned. Update the traceability matrix with actual status, evidence, and target mission.
+
+---
+
+## 18. Documentation and History Deliverables
+
+Create or update only the following Mission 02 records as allowed by `WORK_PROTOCOL.md`. Follow existing naming and report conventions; do not create duplicate indexes or alternate history layouts.
+
+Required new documents:
+
+1. `docs/history/MISSION-02/implementation-design.md`
+   - Actual module/file design.
+   - Domain entities and lifecycle transitions.
+   - Final Harness layout and artifact schemas.
+   - Project scan/index/snapshot semantics.
+   - Change request, plan, diff, validation, approval and apply contracts.
+   - Filesystem safety and Windows atomic-apply design.
+   - SQLite migration details and Source-of-Truth mapping.
+   - CLI/GUI Application API and command mapping.
+   - ADRs or decision records created during this mission.
+
+2. `docs/history/MISSION-02/final-report.md`
+   - Final verdict and scope.
+   - Created/modified/deleted files with counts.
+   - Commands/tests with exit codes and totals.
+   - GUI manual smoke-test status (performed/not performed).
+   - Migration and recovery test outcomes.
+   - Known limitations, open issues and deferred findings.
+   - Git commit status (do not create a commit without required approval).
+
+Update existing records:
+
+- `docs/PROJECT_STATE.md`
+- `docs/history/mission-index.md`
+- Any existing REV traceability / decision summary file required by the repository's history protocol.
+
+If `AGENT_ENTRYPOINT.md` or the project charter needs a current Mission pointer, update only if the work protocol permits it. Do not rewrite Mission 00 approval records, accepted ADRs, Mission 00 reports, or Mission 01 immutable reports/design records.
+
+### 18.1 Decision records
+
+If Mission 02 must decide details not fixed by accepted ADRs (for example the canonical on-disk Harness directory/Manifest filename, parser crate selection, or Windows replacement strategy), record the options, rationale, risks, and chosen outcome in a new ADR or mission decision record following the repository convention. Do not change the status or content of accepted ADR-0001 through ADR-0006.
+
+---
+
+## 19. Explicitly Out of Scope
+
+Do NOT implement in Mission 02:
+
+- Full Engineering Loop execution engine.
+- Graph Runtime execution, scheduler, parallel graph execution, or Graph Editor.
+- General Agent Runtime or multi-agent collaboration.
+- General Tool Runtime and arbitrary shell execution.
+- Remote Engine daemon / IPC (planned under ADR-0003 roadmap).
+- Full AI Provider/Model management or real API-key entry/storage.
+- OS Keychain / Credential Manager integration unless already present as an accepted, reusable contract; otherwise defer.
+- Project build/test command execution during project registration or scan.
+- Arbitrary code execution from Skill, Policy, Validator, Markdown, YAML, or TOML files.
+- Automatic direct filesystem edits by an LLM without plan, diff, validation, approval, and apply governance.
+- Full Graph-based validator orchestration.
+- Destructive deletion of projects or their historical records.
+
+If a dependency is needed for a later mission, define a narrow contract and record it; do not implement the later subsystem prematurely.
+
+---
+
+## 20. Git and Change Management Rules
+
+- Preserve Mission 00 commit `92e3654` and Mission 01 commit `5517914`; never rewrite them.
+- Start from a clean working tree and record the baseline commit.
+- Do not stage unrelated user changes.
+- Do not include runtime databases, WAL/SHM files, API keys, secrets, `target/`, `node_modules/`, or frontend build output.
+- Preserve the existing Tauri source/config files (`tauri.conf.json`, `capabilities/default.json`, `build.rs`, and `src-tauri/src/`). Do not delete them.
+- Generated `apps/desktop/src-tauri/gen/schemas/` files may remain local and should follow the repository's explicit `.gitignore` policy; do not delete local generated files just to change Git tracking.
+- Do not amend or force-push.
+- Do not create a Mission 02 commit or push unless the user explicitly approves after reviewing the final report and Git diff, consistent with `WORK_PROTOCOL.md`.
+- Do not change remotes or Git identity configuration.
+
+---
+
+## 21. Completion Gates
+
+Mission 02 may be reported `PASS` only if all applicable gates below pass.
+
+### Gate A — Project Registry
+
+- Register/list/show/update/archive work through Application API.
+- Duplicate, invalid, inaccessible, and unsafe root paths are handled safely.
+- CLI and GUI use the same services.
+
+### Gate B — Harness Core
+
+- Canonical project Harness layout is documented and implemented.
+- Manifest / Policy / Validator TOML parsing works.
+- Skill Markdown + YAML Frontmatter parsing works.
+- Scan/index/snapshot behavior is deterministic and safe.
+- SQLite indexes update transactionally and do not replace filesystem Source of Truth.
+
+### Gate C — Change Governance
+
+- Natural-language requests can be submitted and persisted.
+- Structured/manual plans work honestly without claiming AI generation.
+- Diff is deterministic and bound to plan/content hashes.
+- Proposed Harness state is validated.
+- `GrantApproval` / `DenyApproval` use exact hash-bound approvals.
+- Stale or changed content invalidates approval.
+
+### Gate D — Safe Apply and Recovery
+
+- Create/Modify/Delete are supported or explicitly rejected with a documented reason.
+- Windows staging/replacement/backup behavior is tested.
+- Journal and recovery are idempotent under fault injection.
+- Unsafe rollback enters the existing intervention state and preserves backups.
+- No partial apply is reported as success.
+
+### Gate E — Rollback
+
+- `CreateRollbackChangeRequest` produces a new governed request.
+- Rollback validates current hashes and refuses unsafe/conflicted restoration.
+- Rollback uses the same approval, journal, apply, and audit pipeline.
+
+### Gate F — CLI and GUI
+
+- Project and Harness core workflows are available through CLI and GUI.
+- No duplicated business logic or direct UI database access.
+- UI covers project registration, Harness browsing/editing, request/plan/diff/validation/approval/apply/history.
+- Frontend build and Tauri build pass.
+
+### Gate G — Quality and History
+
+- Formatting, check, test, Clippy, build, smoke and targeted safety tests pass.
+- Required documentation and state/index updates are complete.
+- REV-02/06/08/10 are evidenced as implemented or explicitly split with an approved reason.
+- Deferred findings remain tracked.
+- Mission 00/01 historical records and commits are preserved.
+- Final Git diff is reviewed and no unrelated changes are included.
+
+If any safety-critical gate fails, final verdict must be `PARTIAL PASS` or `BLOCKED`, not `PASS`.
+
+---
+
+## 22. Final Report Format
+
+The final report must include:
+
+1. Final verdict: `PASS`, `PARTIAL PASS`, or `BLOCKED`.
+2. Repository root, baseline commit, final `HEAD`, branch, and Git status.
+3. Preflight result and any stop-condition checks.
+4. Project Registry capabilities and exact CLI/API commands.
+5. Harness artifact layout and parser/validator behavior.
+6. Change request, planner seam, plan/diff/validation/approval/apply workflow.
+7. Windows filesystem safety, atomicity limits, backup, journal, rollback and recovery behavior.
+8. SQLite migration number, schema changes, and fresh/upgrade test results.
+9. GUI screens and user workflows implemented; distinguish automated build from manual visual test.
+10. Full tests and commands with exit codes, pass/fail counts, and platform limitations.
+11. Files created/modified/deleted and counts.
+12. REV-01 through REV-10 traceability status.
+13. Security limitations, open decisions, risks, and deferred work.
+14. Git commit status and whether user approval is required.
+15. Next Mission proposal with prerequisites.
+
+The CLI's short terminal summary is not the official history. Persist the complete report to `docs/history/MISSION-02/final-report.md` and the design to `docs/history/MISSION-02/implementation-design.md`.
+
+---
+
+## 23. Stop Condition / Handover
+
+After completing Mission 02, update the project state and mission index, produce the required reports, and STOP.
+
+Do not start Mission 03. Do not create or push a Git commit without explicit user approval. Report the exact files and verification evidence, then wait for the user's review and approval.
+
+**END OF MISSION 02**

@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 gantry-app.workspace = true
 gantry-domain.workspace = true
+gantry-harness.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+gantry-adapters.workspace = true
 tempfile.workspace = true

@@ -1,6 +1,11 @@
+use std::fs;
 use std::process::Command;
 
-use gantry_app::{PlatformInfo, StorageStatus};
+use gantry_app::{
+    ApplyStatusSummary, ApprovalRequestRecord, ChangePlanDiff, ChangeRequestDetail,
+    ChangeRequestSummary, HarnessScanResult, HarnessValidationResult, PlatformInfo, ProjectRecord,
+    StorageStatus,
+};
 use tempfile::TempDir;
 
 #[test]
@@ -70,5 +75,121 @@ fn cli_version_platform_info_and_storage_status_work_with_temp_db() {
     assert!(status.quick_check_ok);
     assert_eq!(status.canonical_tables_present, 20);
     assert!(status.missing_tables.is_empty());
-    assert_eq!(status.applied_migrations.len(), 1);
+    assert_eq!(status.applied_migrations.len(), 2);
+}
+
+#[test]
+fn cli_end_to_end_project_harness_change_approval_apply_and_rollback() {
+    let bin = env!("CARGO_BIN_EXE_gantry");
+    let db_dir = TempDir::new().expect("db dir");
+    let proj_dir = TempDir::new().expect("proj dir");
+    let db_str = db_dir
+        .path()
+        .join("e2e.db")
+        .to_str()
+        .expect("utf8")
+        .to_string();
+    let proj_str = proj_dir.path().to_str().expect("utf8").to_string();
+
+    fs::create_dir_all(proj_dir.path().join(".gantry/docs")).expect("mkdir");
+    fs::write(
+        proj_dir.path().join(".gantry/harness.toml"),
+        "schema_version = 1\nid = \"cli-h\"\nname = \"CLI Harness\"\nversion = \"1.0.0\"\nadapter_profile = \"rust-sqlite\"\n",
+    )
+    .expect("write manifest");
+
+    let run_cli = |args: &[&str]| -> Vec<u8> {
+        let mut full = vec!["--db", &db_str, "--json"];
+        full.extend_from_slice(args);
+        let out = Command::new(bin).args(&full).output().expect("exec cli");
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    let proj: ProjectRecord = serde_json::from_slice(&run_cli(&[
+        "project",
+        "register",
+        &proj_str,
+        "--adapter",
+        "rust-sqlite",
+    ]))
+    .expect("parse project");
+
+    let scan: HarnessScanResult =
+        serde_json::from_slice(&run_cli(&["project", "scan", proj.project_id.as_str()]))
+            .expect("parse scan");
+    assert_eq!(scan.artifact_count, 1);
+
+    let chg: ChangeRequestSummary = serde_json::from_slice(&run_cli(&[
+        "change",
+        "create",
+        proj.project_id.as_str(),
+        "--prompt",
+        "Add architecture doc",
+    ]))
+    .expect("parse change");
+
+    let planned: ChangeRequestDetail = serde_json::from_slice(&run_cli(&[
+        "change",
+        "plan",
+        chg.change_id.as_str(),
+        "--path",
+        ".gantry/docs/arch.md",
+        "--op",
+        "create",
+        "--content",
+        "# Arch\n",
+        "--rationale",
+        "Add doc",
+    ]))
+    .expect("parse plan");
+    let plan_hash = planned.summary.plan_hash.expect("plan hash");
+
+    let diff: ChangePlanDiff =
+        serde_json::from_slice(&run_cli(&["change", "diff", chg.change_id.as_str()]))
+            .expect("parse diff");
+    assert_eq!(diff.files.len(), 1);
+
+    let val: HarnessValidationResult =
+        serde_json::from_slice(&run_cli(&["change", "validate", chg.change_id.as_str()]))
+            .expect("parse val");
+    assert_eq!(val.status, gantry_domain::ValidationStatus::Pass);
+
+    let detail: ChangeRequestDetail =
+        serde_json::from_slice(&run_cli(&["change", "show", chg.change_id.as_str()]))
+            .expect("parse show");
+    let apr_id = detail.approvals[0].approval_id.as_str().to_string();
+
+    let apr: ApprovalRequestRecord = serde_json::from_slice(&run_cli(&[
+        "approval",
+        "grant",
+        &apr_id,
+        "--bound-hash",
+        &plan_hash,
+        "--rationale",
+        "Looks good",
+    ]))
+    .expect("parse approval");
+    assert_eq!(apr.status, gantry_domain::ApprovalRequestStatus::Approved);
+
+    let applied: ApplyStatusSummary =
+        serde_json::from_slice(&run_cli(&["change", "apply", chg.change_id.as_str()]))
+            .expect("parse apply");
+    assert_eq!(applied.status, gantry_domain::ChangeRequestStatus::Applied);
+    assert!(proj_dir.path().join(".gantry/docs/arch.md").exists());
+
+    let rb: ChangeRequestDetail = serde_json::from_slice(&run_cli(&[
+        "change",
+        "rollback",
+        chg.change_id.as_str(),
+        "--rationale",
+        "Undo",
+    ]))
+    .expect("parse rollback");
+    assert_eq!(rb.summary.origin, gantry_domain::ChangeOrigin::Rollback);
 }

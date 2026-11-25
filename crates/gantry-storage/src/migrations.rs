@@ -38,11 +38,19 @@ pub struct SqlMigration {
 }
 
 /// Ordered forward-only SQL migrations embedded from the workspace `migrations/` directory.
-pub const MIGRATIONS: &[SqlMigration] = &[SqlMigration {
-    version: 1,
-    name: "0001_initial_schema",
-    sql: include_str!("../../../migrations/0001_initial_schema.sql"),
-}];
+/// `0001_initial_schema.sql` is immutable after Mission 01 commit `5517914`.
+pub const MIGRATIONS: &[SqlMigration] = &[
+    SqlMigration {
+        version: 1,
+        name: "0001_initial_schema",
+        sql: include_str!("../../../migrations/0001_initial_schema.sql"),
+    },
+    SqlMigration {
+        version: 2,
+        name: "0002_mission_02_harness_governance",
+        sql: include_str!("../../../migrations/0002_mission_02_harness_governance.sql"),
+    },
+];
 
 pub fn sha256_hex(content: &str) -> String {
     let mut hasher = Sha256::new();

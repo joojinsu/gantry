@@ -12,7 +12,9 @@ path = "src/main.rs"
 clap.workspace = true
 gantry-adapters.workspace = true
 gantry-app.workspace = true
+gantry-domain.workspace = true
 gantry-storage.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

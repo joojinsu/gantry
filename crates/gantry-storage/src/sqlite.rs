@@ -2,9 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::time::Duration;
 
-use gantry_app::{
-    AppError, AppResult, AppliedMigrationInfo, StoragePort, StorageStatus, CANONICAL_TABLE_COUNT,
-};
+use gantry_app::{AppError, AppResult, AppliedMigrationInfo, StorageStatus, CANONICAL_TABLE_COUNT};
 use gantry_domain::UtcTimestamp;
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
@@ -32,6 +30,12 @@ impl SqliteStorage {
     /// Opens (creating parent directories if needed) a file-backed SQLite database,
     /// verifies connection pragmas, and runs all pending forward-only SQL migrations.
     pub fn open_and_migrate(config: DatabaseConfig) -> AppResult<Self> {
+        Self::open_and_migrate_up_to(config, i64::MAX)
+    }
+
+    /// Opens a file-backed database and applies migrations up to `max_version` (inclusive).
+    /// Useful for upgrade tests from Mission 01 schema v1 to Mission 02 schema v2.
+    pub fn open_and_migrate_up_to(config: DatabaseConfig, max_version: i64) -> AppResult<Self> {
         if let Some(parent) = config.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|err| AppError::Storage {
@@ -42,7 +46,7 @@ impl SqliteStorage {
         }
 
         let storage = Self { config };
-        storage.run_migrations()?;
+        storage.run_migrations_up_to(max_version)?;
         Ok(storage)
     }
 
@@ -78,69 +82,7 @@ impl SqliteStorage {
         Ok(value)
     }
 
-    fn run_migrations(&self) -> AppResult<()> {
-        let mut conn = self.open_connection()?;
-        conn.execute_batch(SCHEMA_MIGRATIONS_DDL)
-            .map_err(|err| map_sql_err("ensure_schema_migrations", err))?;
-
-        for migration in MIGRATIONS {
-            let expected_checksum = sha256_hex(migration.sql);
-
-            let existing: Option<String> = conn
-                .query_row(
-                    "SELECT checksum_sha256 FROM schema_migrations WHERE version = ?1",
-                    params![migration.version],
-                    |row| row.get(0),
-                )
-                .map(Some)
-                .or_else(|err| match err {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(map_sql_err("check_migration_version", other)),
-                })?;
-
-            if let Some(recorded_checksum) = existing {
-                if recorded_checksum != expected_checksum {
-                    return Err(AppError::Storage {
-                        operation: "verify_migration_checksum".to_string(),
-                        message: format!(
-                            "migration {} ({}) checksum mismatch: expected {}, found {}",
-                            migration.version, migration.name, expected_checksum, recorded_checksum
-                        ),
-                    });
-                }
-                continue;
-            }
-
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| map_sql_err("begin_migration_tx", err))?;
-
-            tx.execute_batch(migration.sql)
-                .map_err(|err| map_sql_err(migration.name, err))?;
-
-            let applied_at = UtcTimestamp::now().to_rfc3339_utc();
-            tx.execute(
-                "INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    migration.version,
-                    migration.name,
-                    expected_checksum,
-                    applied_at
-                ],
-            )
-            .map_err(|err| map_sql_err("record_migration", err))?;
-
-            tx.commit()
-                .map_err(|err| map_sql_err("commit_migration_tx", err))?;
-        }
-
-        Ok(())
-    }
-}
-
-impl StoragePort for SqliteStorage {
-    fn get_storage_status(&self) -> AppResult<StorageStatus> {
+    pub(crate) fn query_storage_status(&self) -> AppResult<StorageStatus> {
         let conn = self.open_connection()?;
 
         let journal_mode: String = conn
@@ -211,6 +153,69 @@ impl StoragePort for SqliteStorage {
             checked_at_utc: UtcTimestamp::now(),
         })
     }
+
+    fn run_migrations_up_to(&self, max_version: i64) -> AppResult<()> {
+        let mut conn = self.open_connection()?;
+        conn.execute_batch(SCHEMA_MIGRATIONS_DDL)
+            .map_err(|err| map_sql_err("ensure_schema_migrations", err))?;
+
+        for migration in MIGRATIONS {
+            if migration.version > max_version {
+                continue;
+            }
+            let expected_checksum = sha256_hex(migration.sql);
+
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT checksum_sha256 FROM schema_migrations WHERE version = ?1",
+                    params![migration.version],
+                    |row| row.get(0),
+                )
+                .map(Some)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(map_sql_err("check_migration_version", other)),
+                })?;
+
+            if let Some(recorded_checksum) = existing {
+                if recorded_checksum != expected_checksum {
+                    return Err(AppError::Storage {
+                        operation: "verify_migration_checksum".to_string(),
+                        message: format!(
+                            "migration {} ({}) checksum mismatch: expected {}, found {}",
+                            migration.version, migration.name, expected_checksum, recorded_checksum
+                        ),
+                    });
+                }
+                continue;
+            }
+
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| map_sql_err("begin_migration_tx", err))?;
+
+            tx.execute_batch(migration.sql)
+                .map_err(|err| map_sql_err(migration.name, err))?;
+
+            let applied_at = UtcTimestamp::now().to_rfc3339_utc();
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    migration.version,
+                    migration.name,
+                    expected_checksum,
+                    applied_at
+                ],
+            )
+            .map_err(|err| map_sql_err("record_migration", err))?;
+
+            tx.commit()
+                .map_err(|err| map_sql_err("commit_migration_tx", err))?;
+        }
+
+        Ok(())
+    }
 }
 
 fn configure_connection(conn: &Connection, config: &DatabaseConfig) -> AppResult<()> {
@@ -252,7 +257,15 @@ fn configure_connection(conn: &Connection, config: &DatabaseConfig) -> AppResult
     Ok(())
 }
 
-fn map_sql_err(operation: &str, err: rusqlite::Error) -> AppError {
+pub(crate) fn map_sql_err(operation: &str, err: rusqlite::Error) -> AppError {
+    if let rusqlite::Error::SqliteFailure(code, _) = &err {
+        if code.code == rusqlite::ErrorCode::ConstraintViolation {
+            return AppError::Conflict {
+                kind: "SQLITE_CONSTRAINT".to_string(),
+                message: format!("{operation}: {err}"),
+            };
+        }
+    }
     AppError::Storage {
         operation: operation.to_string(),
         message: err.to_string(),

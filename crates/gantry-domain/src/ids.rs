@@ -104,7 +104,9 @@ macro_rules! define_typed_id {
 define_typed_id!(ProjectId, "prj", "ProjectId");
 define_typed_id!(HarnessSnapshotId, "hsn", "HarnessSnapshotId");
 define_typed_id!(HarnessArtifactId, "har", "HarnessArtifactId");
+define_typed_id!(ScanId, "scn", "ScanId");
 define_typed_id!(ChangeRequestId, "chg", "ChangeRequestId");
+define_typed_id!(ChangeItemId, "cit", "ChangeItemId");
 define_typed_id!(ValidationReportId, "val", "ValidationReportId");
 define_typed_id!(MissionId, "msn", "MissionId");
 define_typed_id!(TaskId, "tsk", "TaskId");

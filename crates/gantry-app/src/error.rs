@@ -1,4 +1,4 @@
-use gantry_domain::DomainError;
+use gantry_domain::{DomainError, HarnessDiagnostic};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,16 +11,52 @@ pub enum AppError {
     Domain { message: String },
 
     #[error("validation failed: {message}")]
-    ValidationFailed { message: String },
+    ValidationFailed {
+        message: String,
+        #[serde(default)]
+        diagnostics: Vec<HarnessDiagnostic>,
+    },
+
+    #[error("policy violation ({rule}): {message}")]
+    PolicyViolation { rule: String, message: String },
+
+    #[error("approval required or denied: {message}")]
+    ApprovalError { message: String },
+
+    #[error("conflict ({kind}): {message}")]
+    Conflict { kind: String, message: String },
 
     #[error("storage error ({operation}): {message}")]
     Storage { operation: String, message: String },
+
+    #[error("filesystem error ({operation}): {message}")]
+    Filesystem { operation: String, message: String },
 
     #[error("configuration error: {message}")]
     Configuration { message: String },
 
     #[error("not found: {entity} ({id})")]
     NotFound { entity: String, id: String },
+}
+
+impl AppError {
+    /// Deterministic CLI exit code mapping (§12.4):
+    /// - 2: validation failures
+    /// - 3: policy / approval denials
+    /// - 4: conflicts (duplicate root, stale hash, lock conflict)
+    /// - 1: operational / storage / not-found errors
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::ValidationFailed { .. } => 2,
+            Self::PolicyViolation { .. } | Self::ApprovalError { .. } => 3,
+            Self::Conflict { .. } => 4,
+            Self::Domain { .. }
+            | Self::Storage { .. }
+            | Self::Filesystem { .. }
+            | Self::Configuration { .. }
+            | Self::NotFound { .. } => 1,
+        }
+    }
 }
 
 impl From<DomainError> for AppError {
