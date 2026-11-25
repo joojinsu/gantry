@@ -6,6 +6,8 @@
 |---|---|---|---|---|
 | MISSION-00 | PASS | 2026-11-25 | Architecture Charter 수립 (Architecture 9종, ADR 6종, Diagram 10종 완료; Legacy 30~33 UNVERIFIED 명시) | `MISSION-00/final-report.md` |
 | MISSION-00-APPROVAL | APPROVED | 2026-11-25 | 아키텍처 최종 검토(`CONDITIONAL PASS`), ADR-0001~0006 `ACCEPTED`, OD-001~005 확정(`gantry-*`/SQLite), REV-04/07 Mission 01 필수 등록, 초기 Git 기준선 커밋 | `MISSION-00/architecture-review.md`, `MISSION-00/approval-record.md` |
+| MISSION-01 | BLOCKED | 2026-11-25 | Preflight 중단 — Rust(`rustc`/`cargo`/`rustup`) 및 MSVC C++ Build Tools 미설치(구현 미착수, 기준선 보존) | `MISSION-01/final-report.md` |
+| MISSION-01 (Re-run) | PASS | 2026-11-25 | 9개 `gantry-*` Cargo Workspace, Domain 상태기계, `rusqlite` 20-table 마이그레이션(`REV-02/03/04/06/07`), 공유 `PlatformApi` CLI+Tauri 2 쉘 완료(22/22 테스트, clippy/fmt/UI 빌드 통과) | `MISSION-01/final-report.md`, `MISSION-01/implementation-design.md` |
 
 ## 사용 규칙
 

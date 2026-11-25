@@ -1,0 +1,31 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Local SQLite databases and runtime state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+/.gantry/
+
+# Frontend dependencies and build artifacts
+/apps/desktop/ui/node_modules/
+/apps/desktop/ui/dist/
+/apps/desktop/src-tauri/gen/schemas/
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

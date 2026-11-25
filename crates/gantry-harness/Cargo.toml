@@ -1,0 +1,9 @@
+[package]
+name = "gantry-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gantry-domain.workspace = true
+serde.workspace = true

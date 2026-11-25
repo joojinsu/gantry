@@ -1,0 +1,16 @@
+[package]
+name = "gantry-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gantry-domain.workspace = true
+gantry-graph.workspace = true
+gantry-harness.workspace = true
+gantry-loop.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

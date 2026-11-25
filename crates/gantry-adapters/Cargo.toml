@@ -1,0 +1,8 @@
+[package]
+name = "gantry-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gantry-app.workspace = true

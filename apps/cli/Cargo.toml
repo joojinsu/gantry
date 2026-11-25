@@ -1,0 +1,19 @@
+[package]
+name = "gantry-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gantry"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+gantry-adapters.workspace = true
+gantry-app.workspace = true
+gantry-storage.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

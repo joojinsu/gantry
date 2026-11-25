@@ -1,0 +1,419 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use crate::error::{DomainError, DomainResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProjectStatus {
+    Active,
+    Archived,
+}
+
+impl ProjectStatus {
+    pub fn transition_to(self, next: Self) -> DomainResult<Self> {
+        match (self, next) {
+            (Self::Active, Self::Archived) | (Self::Archived, Self::Active) => Ok(next),
+            _ => Err(DomainError::InvalidTransition {
+                entity: "Project",
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            }),
+        }
+    }
+}
+
+/// Engineering Loop Mission lifecycle (docs/architecture/domain-and-data-model.md Diagram 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MissionStatus {
+    Requested,
+    Analyzing,
+    Planning,
+    Executing,
+    Validating,
+    Evaluating,
+    Retrying,
+    Blocked,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl MissionStatus {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use MissionStatus::*;
+        matches!(
+            (self, next),
+            (Requested, Analyzing)
+                | (Analyzing, Planning | Paused | Cancelled)
+                | (Planning, Executing | Paused | Cancelled)
+                | (Executing, Validating | Paused | Cancelled)
+                | (Validating, Evaluating | Cancelled)
+                | (Evaluating, Completed | Retrying | Blocked | Failed)
+                | (Retrying, Planning | Executing)
+                | (Blocked, Planning | Cancelled)
+                | (Paused, Executing | Cancelled)
+        )
+    }
+
+    pub fn transition_to(self, next: Self) -> DomainResult<Self> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(DomainError::InvalidTransition {
+                entity: "Mission",
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskStatus {
+    Pending,
+    Queued,
+    Running,
+    Validating,
+    Retrying,
+    Blocked,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use TaskStatus::*;
+        matches!(
+            (self, next),
+            (Pending, Queued | Cancelled)
+                | (Queued, Running | Cancelled)
+                | (Running, Validating | Blocked | Failed | Cancelled)
+                | (
+                    Validating,
+                    Completed | Retrying | Blocked | Failed | Cancelled
+                )
+                | (Retrying, Queued | Running | Cancelled)
+                | (Blocked, Queued | Cancelled)
+        )
+    }
+
+    pub fn transition_to(self, next: Self) -> DomainResult<Self> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(DomainError::InvalidTransition {
+                entity: "Task",
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            })
+        }
+    }
+}
+
+/// Graph Run lifecycle (Diagram 7 + REV-07 `NeedsIntervention`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GraphRunStatus {
+    Created,
+    Queued,
+    Running,
+    WaitingApproval,
+    Cancelling,
+    Interrupted,
+    Recovering,
+    /// REV-07: Explicit intervention state when recovery hits a non-idempotent / ambiguous step.
+    NeedsIntervention,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl GraphRunStatus {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use GraphRunStatus::*;
+        matches!(
+            (self, next),
+            (Created, Queued | Failed | Cancelled)
+                | (Queued, Running | Cancelled)
+                | (
+                    Running,
+                    WaitingApproval | Cancelling | Interrupted | Succeeded | Failed
+                )
+                | (WaitingApproval, Running | Cancelled)
+                | (Cancelling, Cancelled)
+                | (Interrupted, Recovering)
+                | (Recovering, Running | NeedsIntervention | Failed)
+                | (NeedsIntervention, Running | Failed | Cancelled)
+        )
+    }
+
+    pub fn transition_to(self, next: Self) -> DomainResult<Self> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(DomainError::InvalidTransition {
+                entity: "GraphRun",
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NodeExecutionStatus {
+    Queued,
+    Running,
+    WaitingApproval,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+impl NodeExecutionStatus {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use NodeExecutionStatus::*;
+        matches!(
+            (self, next),
+            (Queued, Running | Skipped | Cancelled)
+                | (Running, WaitingApproval | Succeeded | Failed | Cancelled)
+                | (WaitingApproval, Running | Cancelled)
+        )
+    }
+
+    pub fn transition_to(self, next: Self) -> DomainResult<Self> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(DomainError::InvalidTransition {
+                entity: "NodeExecution",
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            })
+        }
+    }
+}
+
+/// REV-06: Origin of a Harness ChangeRequest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChangeOrigin {
+    DirectEdit,
+    AiNaturalLanguage,
+    Rollback,
+}
+
+/// REV-06: Explicit distinction between direct user commits and explicit approval gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApprovalMode {
+    DirectUserCommit,
+    ExplicitGate,
+}
+
+/// Harness ChangeRequest lifecycle (Diagram 8 + REV-06: explicitly excludes `Drafting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChangeRequestStatus {
+    Requested,
+    Planning,
+    Planned,
+    Validating,
+    ValidationFailed,
+    PendingApproval,
+    Approved,
+    Applying,
+    StaleConflict,
+    Applied,
+    Rejected,
+    Expired,
+    RolledBack,
+}
+
+impl ChangeRequestStatus {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use ChangeRequestStatus::*;
+        matches!(
+            (self, next),
+            (Requested, Planning)
+                | (Planning, Planned)
+                | (Planned, Validating)
+                | (Validating, ValidationFailed | PendingApproval)
+                | (ValidationFailed, Planning | Rejected)
+                | (PendingApproval, Approved | Rejected | Expired)
+                | (Approved, Applying)
+                | (Applying, StaleConflict | Applied | RolledBack)
+                | (StaleConflict, Planning)
+        )
+    }
+
+    pub fn transition_to(self, next: Self) -> DomainResult<Self> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(DomainError::InvalidTransition {
+                entity: "ChangeRequest",
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            })
+        }
+    }
+}
+
+impl fmt::Display for ChangeRequestStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApprovalRequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Cancelled,
+}
+
+impl ApprovalRequestStatus {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use ApprovalRequestStatus::*;
+        matches!(
+            (self, next),
+            (Pending, Approved | Rejected | Expired | Cancelled)
+        )
+    }
+
+    pub fn transition_to(self, next: Self) -> DomainResult<Self> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(DomainError::InvalidTransition {
+                entity: "ApprovalRequest",
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ApprovalRequestStatus, ChangeRequestStatus, GraphRunStatus, MissionStatus,
+        NodeExecutionStatus, TaskStatus,
+    };
+
+    #[test]
+    fn mission_lifecycle_valid_and_invalid_transitions() {
+        let s = MissionStatus::Requested
+            .transition_to(MissionStatus::Analyzing)
+            .and_then(|s| s.transition_to(MissionStatus::Planning))
+            .and_then(|s| s.transition_to(MissionStatus::Executing))
+            .and_then(|s| s.transition_to(MissionStatus::Validating))
+            .and_then(|s| s.transition_to(MissionStatus::Evaluating))
+            .and_then(|s| s.transition_to(MissionStatus::Completed))
+            .expect("valid happy path");
+        assert_eq!(s, MissionStatus::Completed);
+
+        assert!(MissionStatus::Completed
+            .transition_to(MissionStatus::Executing)
+            .is_err());
+        assert!(MissionStatus::Requested
+            .transition_to(MissionStatus::Completed)
+            .is_err());
+    }
+
+    #[test]
+    fn graph_run_supports_rev07_needs_intervention_transitions() {
+        let recovering = GraphRunStatus::Created
+            .transition_to(GraphRunStatus::Queued)
+            .and_then(|s| s.transition_to(GraphRunStatus::Running))
+            .and_then(|s| s.transition_to(GraphRunStatus::Interrupted))
+            .and_then(|s| s.transition_to(GraphRunStatus::Recovering))
+            .expect("reach recovering");
+
+        let intervention = recovering
+            .transition_to(GraphRunStatus::NeedsIntervention)
+            .expect("Recovering -> NeedsIntervention");
+
+        assert_eq!(
+            intervention
+                .transition_to(GraphRunStatus::Running)
+                .expect("NeedsIntervention -> Running"),
+            GraphRunStatus::Running
+        );
+        assert_eq!(
+            intervention
+                .transition_to(GraphRunStatus::Failed)
+                .expect("NeedsIntervention -> Failed"),
+            GraphRunStatus::Failed
+        );
+        assert_eq!(
+            intervention
+                .transition_to(GraphRunStatus::Cancelled)
+                .expect("NeedsIntervention -> Cancelled"),
+            GraphRunStatus::Cancelled
+        );
+
+        assert!(GraphRunStatus::Running
+            .transition_to(GraphRunStatus::NeedsIntervention)
+            .is_err());
+        assert!(GraphRunStatus::Succeeded
+            .transition_to(GraphRunStatus::Running)
+            .is_err());
+    }
+
+    #[test]
+    fn change_request_lifecycle_excludes_drafting_and_enforces_flow() {
+        // REV-06: "Drafting" must not deserialize into ChangeRequestStatus.
+        assert!(serde_json::from_str::<ChangeRequestStatus>("\"Drafting\"").is_err());
+
+        let applied = ChangeRequestStatus::Requested
+            .transition_to(ChangeRequestStatus::Planning)
+            .and_then(|s| s.transition_to(ChangeRequestStatus::Planned))
+            .and_then(|s| s.transition_to(ChangeRequestStatus::Validating))
+            .and_then(|s| s.transition_to(ChangeRequestStatus::PendingApproval))
+            .and_then(|s| s.transition_to(ChangeRequestStatus::Approved))
+            .and_then(|s| s.transition_to(ChangeRequestStatus::Applying))
+            .and_then(|s| s.transition_to(ChangeRequestStatus::Applied))
+            .expect("valid change lifecycle");
+        assert_eq!(applied, ChangeRequestStatus::Applied);
+
+        // Cannot bypass validation or approval.
+        assert!(ChangeRequestStatus::Planned
+            .transition_to(ChangeRequestStatus::Approved)
+            .is_err());
+        assert!(ChangeRequestStatus::PendingApproval
+            .transition_to(ChangeRequestStatus::Applying)
+            .is_err());
+    }
+
+    #[test]
+    fn approval_task_and_node_transitions_enforce_terminal_states() {
+        assert_eq!(
+            ApprovalRequestStatus::Pending
+                .transition_to(ApprovalRequestStatus::Approved)
+                .expect("approve"),
+            ApprovalRequestStatus::Approved
+        );
+        assert!(ApprovalRequestStatus::Approved
+            .transition_to(ApprovalRequestStatus::Rejected)
+            .is_err());
+
+        assert!(TaskStatus::Pending
+            .transition_to(TaskStatus::Queued)
+            .and_then(|s| s.transition_to(TaskStatus::Running))
+            .is_ok());
+        assert!(TaskStatus::Completed
+            .transition_to(TaskStatus::Running)
+            .is_err());
+
+        assert!(NodeExecutionStatus::Queued
+            .transition_to(NodeExecutionStatus::Running)
+            .and_then(|s| s.transition_to(NodeExecutionStatus::Succeeded))
+            .is_ok());
+        assert!(NodeExecutionStatus::Succeeded
+            .transition_to(NodeExecutionStatus::Failed)
+            .is_err());
+    }
+}

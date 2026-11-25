@@ -1,10 +1,10 @@
 # Engineering Platform — Current Project State
 
 - Last Updated: 2026-11-25
-- Current Mission: NONE (Mission 00 Approved — Ready for Mission 01 Authorization)
-- Current Status: MISSION-00 APPROVED / GIT BASELINE READY / AWAITING MISSION 01 START
-- Last Completed Mission: MISSION-00 (2026-11-25, PASS & APPROVED)
-- Next Action: 사용자의 명시적 Mission 01 (Rust Workspace, Core Domain & SQLite Storage Foundation) 착수 지시 대기
+- Current Mission: NONE (Mission 01 Complete — Awaiting User Review & Mission 02 Approval)
+- Current Status: MISSION-01 PASS / UNCOMMITTED WORKING TREE / AWAITING MISSION 02 APPROVAL
+- Last Completed Mission: MISSION-01 (2026-11-25, PASS)
+- Next Action: Mission 01 보고서 검토, Git 커밋 승인 여부 결정 및 Mission 02 (Harness Core & Change Governance) 승인 대기
 
 ## Confirmed Direction (Approved 2026-11-25)
 
@@ -24,30 +24,38 @@
 
 ## Current Baseline
 
-- Mission 00 설계·검토·승인 완료: Architecture 문서 9종(`gantry-*` 정렬 완료), `ADR-0001`~`ADR-0006` (`ACCEPTED`), 필수 Mermaid 다이어그램 10종, `final-report.md`, `architecture-review.md`, `approval-record.md`, `decision-summary.md` 완비
-- `OD-001`~`OD-005` 모두 승인 확정 (`docs/history/MISSION-00/approval-record.md` 참조)
-- Git 저장소 초기화(`git init`) 및 승인된 문서 기준선 초기 커밋 완료 (`OD-005` 실행)
-- Rust Workspace, 소스 코드, SQLite DB/Migration, 테스트, 빌드는 아직 시작하지 않음 (변경 0건)
+- Mission 00 완료 및 승인(`92e3654`): Architecture 문서 9종(`gantry-*`), `ADR-0001`~`ADR-0006` (`ACCEPTED`), `OD-001`~`OD-005` (`APPROVED`)
+- **Mission 01 완료 (`PASS`, 2026-11-25)**:
+  - 9개 `gantry-*` 패키지 Cargo Workspace 구축 및 비순환 DAG 검증
+  - `gantry-domain` 기초 타입·UTC 타임스탬프·상태 기계(`REV-06`, `REV-07`) 구현
+  - `gantry-storage` (`rusqlite 0.32.1` bundled SQLite `3.46.0`, WAL, FK=ON) + `migrations/0001_initial_schema.sql` 20개 정규 테이블 완료(`REV-03`, `REV-04`, `REV-06`, `REV-07`)
+  - 공유 `gantry-app::PlatformApi` + `REV-02` `GrantApproval`/`DenyApproval` 계약 + `gantry-cli` & `gantry-desktop` (Tauri 2 + React 19 + TS) 최소 쉘 검증 완료
+  - 검증: `cargo fmt --check`, `cargo check`, `cargo test` (22/22), `cargo clippy -D warnings`, `cargo build -p gantry-desktop`, `npm run build`, CLI 스모크 실행 모두 통과
+  - 기록: `docs/history/MISSION-01/implementation-design.md`, `docs/history/MISSION-01/final-report.md`
+  - *(주의: Mission 01 산출물은 아직 Git 커밋 전 상태)*
 
 ## Mission 01 Mandatory Conditions & Review Follow-Up Plan (`REV-01`~`REV-10`)
 
-### Mission 01 필수 조건 (Mandatory)
-- **`REV-04`**: SQLite 20개 논리 테이블 전체 물리 DDL 완성 및 `approval_requests`의 다형성 FK 제거 → Nullable 전용 FK(`change_id`, `run_id`, `node_exec_id`) + `CHECK` 제약 적용
-- **`REV-07`**: `execution_journal` 대상 일반화(`journal_scope` + Nullable 전용 FK `run_id`/`change_id` + `CHECK` 제약으로 Harness `ApplyIntent` 수용) 및 `gantry-domain::GraphRunStatus::NeedsIntervention` 정식 추가
+### Mission 01 완료 항목
+- **`REV-04`** *(COMPLETED in M01)*: 20개 정규 테이블 물리 DDL 완성 및 `approval_requests` 전용 Nullable FK(`change_id`, `run_id`, `node_exec_id`) + `CHECK(=1)` SQLite 테스트 검증 완료
+- **`REV-07`** *(COMPLETED in M01)*: `execution_journal` 대상 일반화(`journal_scope` + `run_id`/`change_id` + `CHECK`) 및 `gantry-domain::GraphRunStatus::NeedsIntervention` 구현·테스트 완료
+- **`REV-03`** *(COMPLETED in M01)*: `graph_runs.project_id NOT NULL FK` + Nullable `task_id` 구현·테스트 완료
+- **`REV-02` (Contract)** *(FOUNDATION in M01)*: `GrantApproval`/`DenyApproval` 단일 명령 계약 확정(CLI 편의 서브커맨드 매핑은 Mission 02)
+- **`REV-06` (Model/Schema)** *(FOUNDATION in M01)*: `Drafting` 배제 및 `ApprovalMode` 모델/DDL 반영(전체 적용 파이프라인은 Mission 02)
 
-### 후속 Mission 반영 계획 (`REV-01`~`REV-10` 보존)
-- **Mission 01**: `REV-04` *(Mandatory)*, `REV-07` *(Mandatory)*, `REV-03` (`graph_runs.project_id` + Nullable `task_id`), `REV-02` (`GrantApproval`/`DenyApproval` 단일화), `REV-06` (`ChangeRequestStatus` 통일 + `approval_mode`), `REV-05` (`system:engine:singleton` 임대 키 규약)
-- **Mission 02**: `REV-02`, `REV-06`, `REV-08` (Windows Atomic Apply Create/Modify/Delete 롤백·락 백오프), `REV-10` (`CreateRollbackChangeRequest` Command)
+### 후속 Mission 반영 계획 (보존)
+- **Mission 02**: `REV-02` (CLI 편의 명령 위임), `REV-06` (직접 편집/AI 변경 적용 파이프라인), `REV-08` (Windows Atomic Apply Create/Modify/Delete 롤백·락 백오프), `REV-10` (`CreateRollbackChangeRequest` Command)
 - **Mission 03 / 04**: `REV-09` (`DecisionNode` 안전 조건 표현식 및 `token_budget` 초과 전이), `REV-01` (Loop `Validating` vs `ValidatorNode` `ValidatorPort` 단일 호출 경로)
-- **Mission 05**: `REV-05` (Engine 자동 감지·핸드오프), `REV-10` (GUI `Project & Secret Settings` 뷰)
+- **Mission 05**: `REV-05` (`system:engine:singleton` 임대 키 및 Engine 자동 감지·핸드오프), `REV-10` (GUI `Project & Secret Settings` 뷰)
 
-> 상세 내역: `docs/history/MISSION-00/architecture-review.md` §4 및 `docs/history/MISSION-00/approval-record.md` §4~5 참조.
+> 상세 내역: `docs/history/MISSION-00/approval-record.md` §4~5, `docs/history/MISSION-01/implementation-design.md` §5 참조.
 
 ## Open Items
 
-- Blocking Open Decisions 없음 (`OD-001`~`OD-005` 모두 2026-11-25 승인 완료)
-- Mission 01 착수 시 로컬 Rust 툴체인(`rustc`/`cargo`) 및 SQLite 빌드 방식(`bundled` 등) 확인 필요
+- **Git 커밋 승인 대기**: Mission 01 산출물은 미커밋 워킹 트리 상태(사용자 승인 후 커밋 여부 결정)
+- **대화형 데스크톱 창 육안 확인 (선택)**: 헤드리스 환경에서 `gantry-desktop` 빌드·테스트 및 UI 프로덕션 빌드까지 통과했으며, 실제 창 실행은 사용자 세션에서 `cargo run -p gantry-desktop`으로 확인 가능
+- **검증 완료된 로컬 툴체인**: `rustc`/`cargo` `1.100.0`, `rustfmt` `1.11.0`, `clippy` `0.1.100`, MSVC Build Tools 2022, Node `v24.20.0`, npm `11.19.0`, WebView2 `158.0.4370.33`
 
 ## Next Approval
 
-사용자의 명시적 **Mission 01 (Rust Workspace, Core Domain & SQLite Storage Foundation)** 착수 지시를 기다린다. (Mission 01 명세에는 `REV-04`, `REV-07` 필수 반영 조건을 포함한다.)
+사용자가 `docs/history/MISSION-01/final-report.md`와 `docs/history/MISSION-01/implementation-design.md`를 검토한 뒤 Mission 01 커밋 여부 및 **Mission 02 (Project Registry, Harness Core & Change Governance)** 착수를 명시적으로 승인한다. (Mission 02는 자동 시작하지 않는다.)
