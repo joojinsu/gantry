@@ -1,0 +1,1 @@
+저장소 루트의 AGENT_ENTRYPOINT.md를 먼저 읽고, 거기에 지정된 문서 읽기 순서를 따르세요. 이번 작업은 docs/missions/MISSION-00/mission.md에 정의된 Mission 00만 수행합니다. 문서에 명시된 범위와 파일 경로를 엄수하고, 완료 보고서·Mission 이력·PROJECT_STATE를 문서 규칙에 따라 남기세요. Mission 01이나 구현 작업은 시작하지 말고 최종 보고 후 승인을 기다리세요.
