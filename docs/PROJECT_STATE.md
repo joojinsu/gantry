@@ -1,10 +1,10 @@
 # Engineering Platform — Current Project State
 
 - Last Updated: 2026-11-26
-- Current Mission: NONE (Mission 04 Complete — Awaiting User Review, Git Approval & Mission 05 Authorization)
-- Current Status: MISSION-04 PASS / UNCOMMITTED WORKING TREE / AWAITING USER APPROVAL
-- Last Completed Mission: MISSION-04 (2026-11-26, PASS)
-- Next Action: Mission 04 완료 보고서·구현 설계서·Git Diff 검토, Git 커밋/푸시 승인 여부 결정 및 Mission 05 (Local Engine Process Daemon & Live Provider/Secret Store) 착수 승인 대기
+- Current Mission: NONE (Mission 04 Residual Safety Hardening Addendum 02 & 03 Complete — Awaiting Independent Audit & Git Approval)
+- Current Status: MISSION-04 COMMITTED (`28ad958`) / ADDENDUM-02 & ADDENDUM-03 (`RS02-AUDIT-01` RESOLVED) IN UNCOMMITTED WORKING TREE / AWAITING AUDIT & COMMIT APPROVAL
+- Last Completed Mission: MISSION-04 + Addendum 02 & Addendum 03 (2026-11-26, PASS)
+- Next Action: `docs/history/MISSION-04/residual-safety-hardening-report.md` 및 Addendum 02/03 Git Diff 독립 감사·커밋 승인 후 Mission 05 (Local Engine Process Daemon & Live Provider/Secret Store) 착수 여부 결정
 
 ## Confirmed Direction (Approved 2026-11-25)
 
@@ -28,13 +28,11 @@
 - Mission 01 완료 및 커밋/푸시(`5517914` → `origin/master`): 9개 `gantry-*` Workspace, `gantry-domain`, `gantry-storage` (`rusqlite` + `0001_initial_schema.sql` 20 tables), 공유 `gantry-app::PlatformApi`, CLI/Desktop 최소 쉘
 - Mission 02 완료 및 커밋/푸시(`a68f2ea` → `origin/master`): Project Registry, Harness Core, Change Governance, `GrantApproval`/`DenyApproval`, Windows Atomic Apply & 9단계 복구(`REV-08`), Governed Rollback(`REV-10` Part 1), Migration v2, CLI & Desktop GUI
 - Mission 03 완료 및 커밋/푸시(`534c0df` → `origin/master`): Graph Runtime(정규 JSON v1, 8단계 컴파일러, ADR-0006 7종 노드, 체크포인트·크래시 복구), `REV-09` 안전 표현식/예산 초과 종단 `Failed`, `REV-01` 단일 `ValidatorPort`, Tool Registry, 오프라인 Mock Agent Provider, Migration v3, CLI/Desktop `Graph Studio` & `Tools & Providers`, `M03-HARDEN-01` 비멱등 Tool 재시도 Fail-Closed 보완 (Rust 49/49, UI 4/4)
-- **Mission 04 완료 (`PASS`, 2026-11-26 — 미커밋 워킹 트리)**:
+- **Mission 04 완료 (`28ad958` → `origin/master`) & Residual Safety Hardening Addendum 02 (`PASS`, 2026-11-26 — 미커밋 워킹 트리)**:
   - **Engineering Loop Runtime (`gantry-domain` + `gantry-loop` + `gantry-app`)**: `TaskAttemptId`/`EvaluationId`/`EvaluationVerdict`, Mission 12상태·Task 9상태 스키마 1:1 정합성(`§4.4`, `Paused -> Retrying` 안전 재시도 전이 포함), 결정론적 `MissionPlannerPort` & `plan_hash`/`snapshot_id` 동결, 순차 Task(`seq_no`) 디스패치 및 Graph Runtime 1:1 위임, 단일 활성 `TaskAttempt`(`idx_task_attempts_single_active`), 미연결 orphan `GraphRun` left anti-join Fail-Closed 탐지(`F04-01`), `WaitingApproval` 비조기평가 및 `grant_approval` 후 재개
-  - **REV-01 & Retry Safety (`M03-HARDEN-01` 보존)**: `LoopValidatingRunner` 경유 단일 `AuthoritativeHarnessValidator` 실행(동일 `validator_id` 보고서 중복 실행 생략), Fail-Closed `assess_retry_safety`(`SafeToRetry`/`RequiresIntervention`/`NotRetryable`), `validation_failed -> NotRetryable`/`RequiresIntervention`, 이전 비멱등 부작용·누락/손상 저널·`NeedsIntervention`·orphan `GraphRun` 시 자동 재시도 차단, `BudgetExceeded` 종단 `Failed`, `mission:{id}` → `run:{id}` 락 순서·펜싱 토큰·협력적 `pause`/`cancel`/재시작 복구·`create_mission`/`create_task` TX 원자적 `idempotency_keys`
-  - **SQLite Migration v4**: `migrations/0004_mission_04_engineering_loop.sql` (`mission_runtime_state`, `task_runtime_bindings`, `task_attempts`, `loop_evaluation_details`; `0001`~`0003` 바이트 불변 보존; v3→v4 업그레이드 데이터 보존 테스트 통과)
-  - **CLI & Desktop GUI**: 전역 `--idempotency-key`, `mission`/`task`/`loop` CLI 명령군, Tauri 2 thin 바인딩 23종 및 React `LoopWorkspace` 7개 뷰 + 커서 기반 `poll_events` 캐치업
-  - **검증 (`Addendum 01` F04-01~F04-04 반영)**: Rust **60/60** 통과(교차 계층 7종 RetrySafety, F04-01 실제 크래시 orphan GraphRun 테스트, F04-02 create 멱등성, F04-03 Paused 재시도, v3→v4 업그레이드, CLI E2E 포함), UI Vitest **5/5** 통과, `fmt`/`check`/`clippy -D warnings`/`cargo tree`/`build -p gantry-cli`/`build -p gantry-desktop`/`npm run build` 및 라이브 CLI 임시 DB 스모크 전건 통과 (`NOT PERFORMED`: 수동 데스크톱 GUI 창 시각 검증)
-  - **기록**: `docs/history/MISSION-04/implementation-design.md`, `docs/history/MISSION-04/final-report.md`
+  - **Addendum 02 & Addendum 03 (`RS-01` ~ `RS-03`, `RS02-AUDIT-01` Resolved)**: ① `request_task_retry_impl`에서 이미 `RetryableFailure`로 선차감된 `TaskStatus::Retrying` 재시도의 `retries_used` 이중 차감 방지(경계 예산 `0`/`1` + 새 재시도 `+1` + 실행 단일성), ② `cancel_mission_impl`의 `GraphRunLockGuard` 기반 `mission:{id} → run:{id}` 사전순 오름차순 all-or-nothing 선획득·재검증·취소·Step C 직전 최종 Orphan 검사 및 실패 시 `ORPHAN_GRAPH_CANCEL_INCOMPLETE` Fail-Closed 전환(종료 Orphan 증거 보존), ③ `inspect_mission_recovery_impl`·`start_mission`·`recover_mission`의 `Requested` Mission 대상 Orphan 최우선 검사
+  - **검증**: Rust **67/67** 통과(기존 60 + Addendum 02 3종 + Addendum 03 `RS02-03-T1~T4` 4종), UI Vitest **5/5** 통과, `fmt`/`check`/`clippy -D warnings`/`build -p gantry-cli`/`build -p gantry-desktop`/`npm run build` 통과, `test-fault-injection` CLI/Desktop 미노출 및 Migration v1~v4 SHA-256 불변 확인 (`NOT PERFORMED`: 수동 데스크톱 GUI 창 시각 검증)
+  - **기록**: `docs/history/MISSION-04/implementation-design.md`, `docs/history/MISSION-04/final-report.md`, `docs/history/MISSION-04/residual-safety-hardening-report.md`
 
 ## Review Findings Traceability (`REV-01`~`REV-10`)
 

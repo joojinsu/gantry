@@ -8,11 +8,12 @@ use gantry_app::{
     AppError, AppResult, BindTaskGraphInput, CreateChangeRequestInput, CreateMissionInput,
     CreateTaskInput, GrantApprovalCommand, GraphFaultHook, GraphFaultPoint, LoopFaultHook,
     LoopFaultPoint, MissionExecutionPolicy, PlatformApi, PlatformApp, RegisterProjectRequest,
-    ReorderTasksInput, RequestContext, RequestTaskRetryInput, StartGraphRunInput, StoragePort,
+    ReorderTasksInput, RequestContext, RequestTaskRetryInput, ResumeGraphRunInput,
+    StartGraphRunInput, StoragePort,
 };
 use gantry_domain::{
     ApprovalMode, ChangeOrigin, EvaluationVerdict, GraphRunStatus, MissionStatus, PlanOrigin,
-    ProjectId, TaskAttemptId, TaskStatus,
+    ProjectId, TaskAttemptId, TaskStatus, UtcTimestamp,
 };
 use gantry_graph::{
     EdgeKind, GraphBudget, GraphDefinition, GraphEdgeSpec, GraphNodeSpec, GraphNodeType,
@@ -2134,4 +2135,1773 @@ fn mission_04_addendum_01_paused_mission_retry_lifecycle_and_safety_gates() {
         env.tool_exec.workspace_write_count(),
         writes_before_unsafe + 1
     );
+}
+
+#[test]
+fn mission_04_addendum_02_rs01_retry_budget_no_double_charge_and_safety_gates() {
+    let env = TestEnv::new();
+
+    let flaky_32 = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs01-flaky-32".to_string(),
+        name: "RS01 Flaky 32".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![GraphNodeSpec {
+            node_id: "flaky_idemp".to_string(),
+            display_name: "Flaky 32".to_string(),
+            node_type: GraphNodeType::ToolNode,
+            inputs: vec![],
+            outputs: vec![],
+            retry: RetryPolicy::default(),
+            config: NodeConfig::Tool {
+                tool_id: "gantry.mock.flaky".to_string(),
+                tool_version: "1.0.0".to_string(),
+                input_mapping: BTreeMap::new(),
+                static_args: BTreeMap::from([
+                    ("fail_times".to_string(), json!(32)),
+                    ("scope_key".to_string(), json!("rs01_boundary_zero")),
+                ]),
+                idempotency_key_template: None,
+                timeout_ms: Some(5_000),
+            },
+        }],
+        edges: vec![],
+    };
+    env.write_graph(".gantry/graphs/rs01_flaky_32.json", &flaky_32);
+
+    // 1. Boundary budget = 0 remaining after RetryableFailure already incremented retries_used (32/32).
+    let m_zero = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-01 Zero Remaining Boundary".to_string(),
+                goal: "Do not double-charge already-accounted RetryableFailure".to_string(),
+                retry_budget: 32,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m_zero");
+    let t_zero = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m_zero.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Flaky 32 exact budget".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 33,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs01_flaky_32.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t_zero");
+
+    let partial = env
+        .app
+        .start_mission(&env.ctx, &m_zero.mission_id)
+        .expect("start partial 32 attempts");
+    assert_eq!(partial.mission.status, MissionStatus::Executing);
+    assert_eq!(partial.mission.retries_used, 32);
+    assert_eq!(partial.tasks[0].status, TaskStatus::Retrying);
+    assert_eq!(partial.attempts.len(), 32);
+
+    let paused = env
+        .app
+        .pause_mission(&env.ctx, &m_zero.mission_id)
+        .expect("pause at retry boundary");
+    assert_eq!(paused.status, MissionStatus::Paused);
+    assert_eq!(paused.retries_used, 32);
+
+    let mut retry_ctx = env.ctx.clone();
+    retry_ctx.idempotency_key = Some("rs01_retry_zero_rem".to_string());
+    let completed_zero = env
+        .app
+        .request_task_retry(
+            &retry_ctx,
+            RequestTaskRetryInput {
+                task_id: t_zero.task_id.clone(),
+                rationale: "Resume already-charged safe retry at budget boundary".to_string(),
+            },
+        )
+        .expect("request_task_retry MUST succeed without double charging");
+    assert_eq!(completed_zero.mission.status, MissionStatus::Completed);
+    assert_eq!(completed_zero.tasks[0].status, TaskStatus::Completed);
+    assert_eq!(completed_zero.attempts.len(), 33);
+    assert_eq!(completed_zero.graph_runs.len(), 33);
+    assert_eq!(
+        completed_zero.mission.retries_used, 32,
+        "already-charged retry must yield retries_used delta == 0"
+    );
+
+    // Same-key replay and no-key duplicate must not double-execute or alter budget.
+    let replayed = env
+        .app
+        .request_task_retry(
+            &retry_ctx,
+            RequestTaskRetryInput {
+                task_id: t_zero.task_id.clone(),
+                rationale: "Resume already-charged safe retry at budget boundary".to_string(),
+            },
+        )
+        .expect("idempotent replay returns cached Completed detail");
+    assert_eq!(replayed.mission.retries_used, 32);
+    assert_eq!(replayed.attempts.len(), 33);
+    assert_eq!(replayed.graph_runs.len(), 33);
+    assert!(matches!(
+        env.app.request_task_retry(
+            &env.ctx,
+            RequestTaskRetryInput {
+                task_id: t_zero.task_id.clone(),
+                rationale: "Duplicate after completion".to_string(),
+            },
+        ),
+        Err(AppError::Conflict { ref kind, .. }) if kind == "TASK_OR_MISSION_TERMINAL"
+    ));
+
+    // 2. Boundary budget = 1 remaining + new retry approval consumes exact +1 (32 -> 33).
+    let flaky_33 = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs01-flaky-33".to_string(),
+        name: "RS01 Flaky 33".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![GraphNodeSpec {
+            node_id: "flaky_idemp".to_string(),
+            display_name: "Flaky 33".to_string(),
+            node_type: GraphNodeType::ToolNode,
+            inputs: vec![],
+            outputs: vec![],
+            retry: RetryPolicy::default(),
+            config: NodeConfig::Tool {
+                tool_id: "gantry.mock.flaky".to_string(),
+                tool_version: "1.0.0".to_string(),
+                input_mapping: BTreeMap::new(),
+                static_args: BTreeMap::from([
+                    ("fail_times".to_string(), json!(33)),
+                    ("scope_key".to_string(), json!("rs01_boundary_one")),
+                ]),
+                idempotency_key_template: None,
+                timeout_ms: Some(5_000),
+            },
+        }],
+        edges: vec![],
+    };
+    env.write_graph(".gantry/graphs/rs01_flaky_33.json", &flaky_33);
+
+    let m_one = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-01 Last-1 Boundary & +1 Accounting".to_string(),
+                goal: "0 delta on already-charged resume, +1 on subsequent new retry".to_string(),
+                retry_budget: 33,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m_one");
+    let t_one = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m_one.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Flaky 33 with exact 33 retry_budget".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 34,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs01_flaky_33.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t_one");
+
+    let p_one = env
+        .app
+        .start_mission(&env.ctx, &m_one.mission_id)
+        .expect("start partial 32");
+    assert_eq!(p_one.mission.retries_used, 32);
+    assert_eq!(p_one.tasks[0].status, TaskStatus::Retrying);
+
+    let paused_one = env
+        .app
+        .pause_mission(&env.ctx, &m_one.mission_id)
+        .expect("pause m_one");
+    assert_eq!(paused_one.status, MissionStatus::Paused);
+
+    let insp_one = env
+        .app
+        .inspect_retry_safety(&env.ctx, &t_one.task_id)
+        .expect("inspect remaining=1");
+    assert_eq!(insp_one.remaining_mission_retry_budget, 1);
+    assert_eq!(insp_one.remaining_task_attempts, 2);
+
+    // Attempt 33 uses pre-charged slot (+0), fails cleanly, then approves NEW retry 34 (+1 -> 33).
+    let comp_one = env
+        .app
+        .request_task_retry(
+            &env.ctx,
+            RequestTaskRetryInput {
+                task_id: t_one.task_id.clone(),
+                rationale: "Resume retry 33 and allow new retry 34".to_string(),
+            },
+        )
+        .expect("complete m_one at attempt 34");
+    assert_eq!(comp_one.mission.status, MissionStatus::Completed);
+    assert_eq!(comp_one.attempts.len(), 34);
+    assert_eq!(comp_one.graph_runs.len(), 34);
+    assert_eq!(comp_one.mission.retries_used, 33);
+
+    // 3. Exhausted mission budget cannot exceed retry_budget:
+    // retry_budget=32, fail_times=33 => Attempt 33 resumes (+0), fails, Attempt 34 denied cleanly.
+    let flaky_over = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs01-flaky-over".to_string(),
+        name: "RS01 Flaky Over".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![GraphNodeSpec {
+            node_id: "flaky_idemp".to_string(),
+            display_name: "Flaky Over".to_string(),
+            node_type: GraphNodeType::ToolNode,
+            inputs: vec![],
+            outputs: vec![],
+            retry: RetryPolicy::default(),
+            config: NodeConfig::Tool {
+                tool_id: "gantry.mock.flaky".to_string(),
+                tool_version: "1.0.0".to_string(),
+                input_mapping: BTreeMap::new(),
+                static_args: BTreeMap::from([
+                    ("fail_times".to_string(), json!(33)),
+                    ("scope_key".to_string(), json!("rs01_over_budget")),
+                ]),
+                idempotency_key_template: None,
+                timeout_ms: Some(5_000),
+            },
+        }],
+        edges: vec![],
+    };
+    env.write_graph(".gantry/graphs/rs01_flaky_over.json", &flaky_over);
+
+    let m_over = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-01 Exhausted After Resumed Retry".to_string(),
+                goal: "Attempt 33 runs cleanly then Attempt 34 is rejected at budget=32"
+                    .to_string(),
+                retry_budget: 32,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m_over");
+    let t_over = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m_over.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Flaky 33 with budget 32".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 34,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs01_flaky_over.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t_over");
+    let _ = env
+        .app
+        .start_mission(&env.ctx, &m_over.mission_id)
+        .expect("start partial 32");
+    let _ = env
+        .app
+        .pause_mission(&env.ctx, &m_over.mission_id)
+        .expect("pause m_over");
+    let halted_over = env
+        .app
+        .request_task_retry(
+            &env.ctx,
+            RequestTaskRetryInput {
+                task_id: t_over.task_id.clone(),
+                rationale: "Run already-charged attempt 33".to_string(),
+            },
+        )
+        .expect("attempt 33 executes then fails at budget 32");
+    assert_eq!(halted_over.mission.status, MissionStatus::Failed);
+    assert_eq!(halted_over.attempts.len(), 33);
+    assert_eq!(halted_over.mission.retries_used, 32);
+
+    // 4. Safety gate regression: NotRetryable (WaitingApproval) & RequiresIntervention remain blocked.
+    env.write_graph(
+        ".gantry/graphs/rs01_gate.json",
+        &gate_then_echo_graph("rs01-gate"),
+    );
+    let m_gate = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-01 WaitingApproval Gate".to_string(),
+                goal: "NotRetryable gate blocks request_task_retry".to_string(),
+                retry_budget: 2,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m_gate");
+    let t_gate = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m_gate.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Wait for approval".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 2,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs01_gate.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t_gate");
+    let waiting = env
+        .app
+        .start_mission(&env.ctx, &m_gate.mission_id)
+        .expect("start m_gate");
+    assert_eq!(waiting.mission.status, MissionStatus::Blocked);
+    let _ = env
+        .app
+        .pause_mission(&env.ctx, &m_gate.mission_id)
+        .expect("pause waiting mission");
+    let gate_denied = env.app.request_task_retry(
+        &env.ctx,
+        RequestTaskRetryInput {
+            task_id: t_gate.task_id.clone(),
+            rationale: "Bypass approval gate via retry".to_string(),
+        },
+    );
+    assert!(matches!(
+        gate_denied,
+        Err(AppError::PolicyViolation { ref rule, .. }) if rule == "RETRY_NOT_SAFE_OR_BUDGET_EXHAUSTED"
+    ));
+    let gate_after = env
+        .app
+        .get_mission(&env.ctx, &m_gate.mission_id)
+        .expect("reload gate");
+    assert_eq!(gate_after.mission.retries_used, 0);
+    assert_eq!(gate_after.attempts.len(), 1);
+
+    // RequiresIntervention (non-idempotent write followed by failure) also denied cleanly with 0 side effects.
+    let unsafe_graph = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs01-unsafe".to_string(),
+        name: "RS01 Unsafe Write Then Fail".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![
+            non_idemp_write_node("write_first", RetryPolicy::default(), None),
+            GraphNodeSpec {
+                node_id: "fail_later".to_string(),
+                display_name: "Fail Later".to_string(),
+                node_type: GraphNodeType::ToolNode,
+                inputs: vec![],
+                outputs: vec![],
+                retry: RetryPolicy::default(),
+                config: NodeConfig::Tool {
+                    tool_id: "gantry.mock.flaky".to_string(),
+                    tool_version: "1.0.0".to_string(),
+                    input_mapping: BTreeMap::new(),
+                    static_args: BTreeMap::from([
+                        ("fail_times".to_string(), json!(5)),
+                        ("scope_key".to_string(), json!("rs01_unsafe_after_write")),
+                    ]),
+                    idempotency_key_template: None,
+                    timeout_ms: Some(5_000),
+                },
+            },
+        ],
+        edges: vec![GraphEdgeSpec {
+            edge_id: "e1".to_string(),
+            from_node: "write_first".to_string(),
+            from_port: "out".to_string(),
+            to_node: "fail_later".to_string(),
+            to_port: "in".to_string(),
+            kind: EdgeKind::Control,
+        }],
+    };
+    env.write_graph(".gantry/graphs/rs01_unsafe.json", &unsafe_graph);
+    let writes_before = env.tool_exec.workspace_write_count();
+    let m_int = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-01 RequiresIntervention Gate".to_string(),
+                goal: "RequiresIntervention gate blocks request_task_retry".to_string(),
+                retry_budget: 2,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m_int");
+    let t_int = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m_int.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Write then fail".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 2,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs01_unsafe.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("create t_int");
+    let _ = env
+        .app
+        .start_mission(&env.ctx, &m_int.mission_id)
+        .expect("start m_int");
+    let _ = env
+        .app
+        .pause_mission(&env.ctx, &m_int.mission_id)
+        .expect("pause m_int");
+    let int_denied = env.app.request_task_retry(
+        &env.ctx,
+        RequestTaskRetryInput {
+            task_id: t_int.task_id.clone(),
+            rationale: "Try unsafe retry".to_string(),
+        },
+    );
+    assert!(matches!(
+        int_denied,
+        Err(AppError::PolicyViolation { ref rule, .. }) if rule == "RETRY_NOT_SAFE_OR_BUDGET_EXHAUSTED"
+    ));
+    let int_after = env
+        .app
+        .get_mission(&env.ctx, &m_int.mission_id)
+        .expect("reload int");
+    assert_eq!(int_after.mission.retries_used, 0);
+    assert_eq!(int_after.attempts.len(), 1);
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before + 1);
+}
+
+#[test]
+fn mission_04_addendum_02_rs02_cancel_propagates_to_orphan_graph_runs() {
+    let env = TestEnv::new();
+    env.write_graph(
+        ".gantry/graphs/rs02_gate.json",
+        &gate_then_echo_graph("rs02-gate"),
+    );
+
+    let write_graph = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs02-write".to_string(),
+        name: "RS02 Write Once".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![non_idemp_write_node(
+            "write_once",
+            RetryPolicy::default(),
+            None,
+        )],
+        edges: vec![],
+    };
+    env.write_graph(".gantry/graphs/rs02_write.json", &write_graph);
+
+    // 1. Non-terminal orphan GraphRun (WaitingApproval): cancel_mission MUST propagate cancellation.
+    let m1 = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-02 Non-Terminal Orphan Cancel".to_string(),
+                goal: "Propagate cancel to orphan WaitingApproval GraphRun".to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m1");
+    let t1 = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m1.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Gate orphan".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs02_gate.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t1");
+    let hook1 = OnceLoopFaultHook::new(LoopFaultPoint::AfterGraphRunBeforeInsertTaskAttempt);
+    assert!(env
+        .app
+        .start_mission_with_fault_hook(&env.ctx, &m1.mission_id, &hook1)
+        .is_err());
+
+    let detail_pre = env
+        .app
+        .get_mission(&env.ctx, &m1.mission_id)
+        .expect("pre-cancel detail");
+    assert!(detail_pre.attempts.is_empty());
+    assert_eq!(detail_pre.graph_runs.len(), 1);
+    let orphan1_id = detail_pre.graph_runs[0].run_id.clone();
+    assert_eq!(
+        detail_pre.graph_runs[0].status,
+        GraphRunStatus::WaitingApproval
+    );
+
+    let cancelled_m1 = env
+        .app
+        .cancel_mission(&env.ctx, &m1.mission_id)
+        .expect("cancel propagates to non-terminal orphan");
+    assert_eq!(cancelled_m1.mission.status, MissionStatus::Cancelled);
+    assert_eq!(cancelled_m1.tasks[0].status, TaskStatus::Cancelled);
+    assert!(
+        cancelled_m1.attempts.is_empty(),
+        "must not fabricate TaskAttempt rows"
+    );
+    assert_eq!(cancelled_m1.graph_runs.len(), 1);
+    assert_eq!(cancelled_m1.graph_runs[0].run_id, orphan1_id);
+    assert_eq!(cancelled_m1.graph_runs[0].status, GraphRunStatus::Cancelled);
+
+    let orphan1_detail = env
+        .app
+        .get_graph_run(&env.ctx, &orphan1_id)
+        .expect("orphan1 evidence preserved");
+    assert_eq!(orphan1_detail.approvals.len(), 1);
+    assert!(!orphan1_detail.checkpoints.is_empty());
+    assert!(orphan1_detail
+        .journal
+        .iter()
+        .any(|j| j.entry_type == "RunCancelled"));
+
+    // Terminal Cancelled Mission is excluded from recovery candidates while RetrySafety keeps surfacing orphan.
+    let rec_after_m1 = env
+        .app
+        .inspect_mission_recovery(&env.ctx, Some(&env.project_id))
+        .expect("inspect recovery");
+    assert!(!rec_after_m1
+        .candidates
+        .iter()
+        .any(|c| c.mission_id == m1.mission_id));
+    let rs_after_m1 = env
+        .app
+        .inspect_retry_safety(&env.ctx, &t1.task_id)
+        .expect("retry safety after cancel");
+    assert_eq!(
+        rs_after_m1.assessment.reason_code,
+        "INTERVENTION_ORPHAN_GRAPH_RUN"
+    );
+
+    // 2. Uncertainty / failure during orphan cancel: live lease & injected failure prevent Cancelled.
+    let m2 = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-02 Uncertain Cancel Fails Closed".to_string(),
+                goal: "Fail closed when orphan cancel cannot be confirmed".to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m2");
+    let _t2 = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m2.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Leased orphan".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs02_gate.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t2");
+    let hook2 = OnceLoopFaultHook::new(LoopFaultPoint::AfterGraphRunBeforeInsertTaskAttempt);
+    assert!(env
+        .app
+        .start_mission_with_fault_hook(&env.ctx, &m2.mission_id, &hook2)
+        .is_err());
+    let orphan2_id = env
+        .app
+        .get_mission(&env.ctx, &m2.mission_id)
+        .expect("m2 detail")
+        .graph_runs[0]
+        .run_id
+        .clone();
+
+    let lease_key = format!("run:{orphan2_id}");
+    let now_str = UtcTimestamp::now().to_rfc3339_utc();
+    env.storage
+        .acquire_execution_lock(
+            &lease_key,
+            Some(&env.project_id),
+            "live-worker",
+            120,
+            &now_str,
+        )
+        .expect("acquire live orphan run lock");
+    let err_lease = env.app.cancel_mission(&env.ctx, &m2.mission_id);
+    assert!(matches!(
+        err_lease,
+        Err(AppError::Conflict { ref kind, .. }) if kind == "ORPHAN_GRAPH_CANCEL_INCOMPLETE"
+    ));
+    let m2_blocked = env
+        .app
+        .get_mission(&env.ctx, &m2.mission_id)
+        .expect("m2 blocked");
+    assert_eq!(m2_blocked.mission.status, MissionStatus::Blocked);
+    assert!(m2_blocked.attempts.is_empty());
+    assert_eq!(
+        m2_blocked.graph_runs[0].status,
+        GraphRunStatus::WaitingApproval
+    );
+
+    env.storage
+        .release_execution_lock(&lease_key, "live-worker")
+        .expect("release lease");
+
+    // Injected failure during cancel_graph_run propagation also leaves Mission Blocked (NOT Cancelled).
+    let fail_cancel_hook = OnceLoopFaultHook::new(LoopFaultPoint::FailOrphanGraphRunCancel);
+    let err_injected =
+        env.app
+            .cancel_mission_with_fault_hook(&env.ctx, &m2.mission_id, &fail_cancel_hook);
+    assert!(matches!(
+        err_injected,
+        Err(AppError::Conflict { ref kind, .. }) if kind == "ORPHAN_GRAPH_CANCEL_INCOMPLETE"
+    ));
+    let m2_still_blocked = env
+        .app
+        .get_mission(&env.ctx, &m2.mission_id)
+        .expect("m2 still blocked");
+    assert_eq!(m2_still_blocked.mission.status, MissionStatus::Blocked);
+    assert_eq!(
+        m2_still_blocked.graph_runs[0].status,
+        GraphRunStatus::WaitingApproval
+    );
+
+    // Once clear, cancel_mission succeeds cleanly.
+    let m2_cancelled = env
+        .app
+        .cancel_mission(&env.ctx, &m2.mission_id)
+        .expect("m2 cancels once lock released");
+    assert_eq!(m2_cancelled.mission.status, MissionStatus::Cancelled);
+    assert_eq!(m2_cancelled.graph_runs[0].status, GraphRunStatus::Cancelled);
+
+    // 3. Already-terminal orphan (Succeeded write) + evidence preservation + repeated cancel idempotency.
+    let writes_before = env.tool_exec.workspace_write_count();
+    let m3 = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-02 Terminal Orphan Evidence Preserved".to_string(),
+                goal: "Do not re-cancel Succeeded orphan or duplicate effects".to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m3");
+    let _t3 = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m3.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Write then crash before task_attempts insert".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs02_write.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("create t3");
+    let hook3 = OnceLoopFaultHook::new(LoopFaultPoint::AfterGraphRunBeforeInsertTaskAttempt);
+    assert!(env
+        .app
+        .start_mission_with_fault_hook(&env.ctx, &m3.mission_id, &hook3)
+        .is_err());
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before + 1);
+
+    let orphan3_id = env
+        .app
+        .get_mission(&env.ctx, &m3.mission_id)
+        .expect("m3 pre-cancel")
+        .graph_runs[0]
+        .run_id
+        .clone();
+    let ev_pre = env
+        .app
+        .get_graph_run(&env.ctx, &orphan3_id)
+        .expect("orphan3 pre");
+    assert_eq!(ev_pre.run.status, GraphRunStatus::Succeeded);
+    let journal_len_pre = ev_pre.journal.len();
+    let cp_len_pre = ev_pre.checkpoints.len();
+    let inv_len_pre = ev_pre.tool_invocations.len();
+
+    let m3_c1 = env
+        .app
+        .cancel_mission(&env.ctx, &m3.mission_id)
+        .expect("cancel with terminal orphan");
+    let m3_c2 = env
+        .app
+        .cancel_mission(&env.ctx, &m3.mission_id)
+        .expect("repeat cancel idempotently");
+    assert_eq!(m3_c1.mission.status, MissionStatus::Cancelled);
+    assert_eq!(m3_c2.mission.status, MissionStatus::Cancelled);
+    assert!(m3_c2.attempts.is_empty());
+    assert_eq!(m3_c2.graph_runs.len(), 1);
+    assert_eq!(m3_c2.graph_runs[0].status, GraphRunStatus::Succeeded);
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before + 1);
+
+    let ev_post = env
+        .app
+        .get_graph_run(&env.ctx, &orphan3_id)
+        .expect("orphan3 post");
+    assert_eq!(ev_post.journal.len(), journal_len_pre);
+    assert_eq!(ev_post.checkpoints.len(), cp_len_pre);
+    assert_eq!(ev_post.tool_invocations.len(), inv_len_pre);
+}
+
+#[test]
+fn mission_04_addendum_02_rs03_requested_mission_orphan_recovery_ordering() {
+    let env = TestEnv::new();
+    env.write_graph(
+        ".gantry/graphs/rs03_echo.json",
+        &echo_graph("rs03-echo", "normal"),
+    );
+    let write_graph = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs03-write".to_string(),
+        name: "RS03 Orphan Write".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![non_idemp_write_node(
+            "write_once",
+            RetryPolicy::default(),
+            None,
+        )],
+        edges: vec![],
+    };
+    env.write_graph(".gantry/graphs/rs03_write.json", &write_graph);
+
+    // 1. Requested Mission + orphan GraphRun created via public start_graph_run API (0 TaskAttempt rows).
+    let m_req_orphan = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-03 Requested With Orphan".to_string(),
+                goal: "Detect orphan even while Mission stays Requested".to_string(),
+                retry_budget: 2,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m_req_orphan");
+    let t_req_orphan = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m_req_orphan.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Requested task with pre-existing task_id GraphRun".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 2,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_write.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("create t_req_orphan");
+
+    let writes_before = env.tool_exec.workspace_write_count();
+    let orphan_run = env
+        .app
+        .start_graph_run(
+            &env.ctx,
+            StartGraphRunInput {
+                project_id: env.project_id.clone(),
+                task_id: Some(t_req_orphan.task_id.clone()),
+                relative_path: Some(".gantry/graphs/rs03_write.json".to_string()),
+                raw_json: None,
+                inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("start external graph run linked to task_id");
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before + 1);
+    assert!(env
+        .app
+        .list_task_attempts(&env.ctx, &t_req_orphan.task_id)
+        .expect("list attempts")
+        .is_empty());
+
+    // inspect_mission_recovery MUST check orphan BEFORE skipping Requested Missions.
+    let rec = env
+        .app
+        .inspect_mission_recovery(&env.ctx, Some(&env.project_id))
+        .expect("inspect recovery");
+    let cand = rec
+        .candidates
+        .iter()
+        .find(|c| c.mission_id == m_req_orphan.mission_id)
+        .expect("Requested+orphan candidate MUST be reported");
+    assert_eq!(cand.status, MissionStatus::Requested);
+    assert_eq!(cand.classification, "NeedsIntervention");
+    assert_eq!(cand.active_task_id.as_ref(), Some(&t_req_orphan.task_id));
+    assert_eq!(cand.active_run_id.as_ref(), Some(&orphan_run.run.run_id));
+    assert!(cand.reason.contains(m_req_orphan.mission_id.as_str()));
+    assert!(cand.reason.contains(t_req_orphan.task_id.as_str()));
+    assert!(cand.reason.contains(orphan_run.run.run_id.as_str()));
+
+    // start_mission & recover_mission MUST reject Requested+orphan fail-closed without creating new runs or effects.
+    assert!(matches!(
+        env.app.start_mission(&env.ctx, &m_req_orphan.mission_id),
+        Err(AppError::Conflict { ref kind, .. }) if kind == "NEEDS_INTERVENTION"
+    ));
+    assert!(matches!(
+        env.app.recover_mission(&env.ctx, &m_req_orphan.mission_id),
+        Err(AppError::Conflict { ref kind, .. }) if kind == "NEEDS_INTERVENTION"
+    ));
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before + 1);
+    let m_req_detail = env
+        .app
+        .get_mission(&env.ctx, &m_req_orphan.mission_id)
+        .expect("detail intact");
+    assert_eq!(m_req_detail.mission.status, MissionStatus::Requested);
+    assert!(m_req_detail.attempts.is_empty());
+    assert_eq!(m_req_detail.graph_runs.len(), 1);
+    let ev_check = env
+        .app
+        .get_graph_run(&env.ctx, &orphan_run.run.run_id)
+        .expect("evidence intact");
+    assert_eq!(ev_check.journal.len(), orphan_run.journal.len());
+    assert_eq!(ev_check.checkpoints.len(), orphan_run.checkpoints.len());
+    assert_eq!(ev_check.tool_invocations.len(), 1);
+
+    // 2. Requested + No Orphan: excluded from inspect_mission_recovery and runs cleanly when started.
+    let m_clean = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS-03 Clean Requested".to_string(),
+                goal: "Normal Requested behavior preserved".to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m_clean");
+    let _t_clean = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m_clean.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Echo clean".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_echo.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t_clean");
+
+    let rec_clean = env
+        .app
+        .inspect_mission_recovery(&env.ctx, Some(&env.project_id))
+        .expect("inspect recovery clean");
+    assert!(!rec_clean
+        .candidates
+        .iter()
+        .any(|c| c.mission_id == m_clean.mission_id));
+
+    let completed_clean = env
+        .app
+        .start_mission(&env.ctx, &m_clean.mission_id)
+        .expect("clean mission completes");
+    assert_eq!(completed_clean.mission.status, MissionStatus::Completed);
+
+    // 3. Terminal states (Completed, Cancelled with orphan) NEVER become resumable or appear in recovery.
+    let cancelled_orphan = env
+        .app
+        .cancel_mission(&env.ctx, &m_req_orphan.mission_id)
+        .expect("cancel Requested mission with terminal orphan");
+    assert_eq!(cancelled_orphan.mission.status, MissionStatus::Cancelled);
+
+    let rec_terminal = env
+        .app
+        .inspect_mission_recovery(&env.ctx, Some(&env.project_id))
+        .expect("inspect terminal");
+    assert!(!rec_terminal
+        .candidates
+        .iter()
+        .any(|c| c.mission_id == m_clean.mission_id || c.mission_id == m_req_orphan.mission_id));
+    assert!(env
+        .app
+        .start_mission(&env.ctx, &m_clean.mission_id)
+        .is_err());
+    assert!(env
+        .app
+        .start_mission(&env.ctx, &m_req_orphan.mission_id)
+        .is_err());
+}
+
+#[test]
+fn mission_04_addendum_03_rs02_t1_external_run_lock_prevents_cancel_before_any_side_effect() {
+    let env = TestEnv::new();
+    env.write_graph(
+        ".gantry/graphs/rs03_t1_gate.json",
+        &gate_then_echo_graph("rs03-t1-gate"),
+    );
+
+    let m = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS02-03-T1 External Lock Prevents Any Side Effect".to_string(),
+                goal: "Fail closed before cancelling active attempt or orphan".to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m");
+    let t1 = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Active WaitingApproval task".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_t1_gate.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t1");
+    let t2 = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m.mission_id.clone(),
+                seq_no: Some(2),
+                title: "Pending task with nonterminal orphan".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_t1_gate.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t2");
+
+    // Start Mission -> t1 executes to WaitingApproval (1 active TaskAttempt, run_1).
+    let blocked = env
+        .app
+        .start_mission(&env.ctx, &m.mission_id)
+        .expect("start m -> t1 WaitingApproval");
+    assert_eq!(blocked.mission.status, MissionStatus::Blocked);
+    assert_eq!(blocked.attempts.len(), 1);
+    let run_1 = blocked.attempts[0].run_id.clone();
+
+    // Start public GraphRun on t2 -> creates nonterminal WaitingApproval orphan run_2 (0 TaskAttempts on t2).
+    let orphan_detail_pre = env
+        .app
+        .start_graph_run(
+            &env.ctx,
+            StartGraphRunInput {
+                project_id: env.project_id.clone(),
+                task_id: Some(t2.task_id.clone()),
+                relative_path: Some(".gantry/graphs/rs03_t1_gate.json".to_string()),
+                raw_json: None,
+                inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("start external run_2 on t2");
+    let run_2 = orphan_detail_pre.run.run_id.clone();
+    assert_eq!(
+        orphan_detail_pre.run.status,
+        GraphRunStatus::WaitingApproval
+    );
+    assert!(env
+        .app
+        .list_task_attempts(&env.ctx, &t2.task_id)
+        .expect("t2 attempts")
+        .is_empty());
+
+    let run_1_j_pre = env
+        .app
+        .get_graph_run(&env.ctx, &run_1)
+        .expect("run_1 pre")
+        .journal
+        .len();
+    let run_2_j_pre = orphan_detail_pre.journal.len();
+
+    // Acquire run_2 lock via competing owner.
+    let run_2_key = format!("run:{run_2}");
+    let now_str = UtcTimestamp::now().to_rfc3339_utc();
+    env.storage
+        .acquire_execution_lock(
+            &run_2_key,
+            Some(&env.project_id),
+            "competing-t1-worker",
+            120,
+            &now_str,
+        )
+        .expect("acquire competing run_2 lock");
+
+    let cancel_err = env.app.cancel_mission(&env.ctx, &m.mission_id);
+    assert!(matches!(
+        cancel_err,
+        Err(AppError::Conflict { ref kind, .. }) if kind == "ORPHAN_GRAPH_CANCEL_INCOMPLETE"
+    ));
+
+    // Assert NO partial cancellation happened anywhere!
+    let run_1_post = env.app.get_graph_run(&env.ctx, &run_1).expect("run_1 post");
+    let run_2_post = env.app.get_graph_run(&env.ctx, &run_2).expect("run_2 post");
+    assert_eq!(run_1_post.run.status, GraphRunStatus::WaitingApproval);
+    assert_eq!(run_2_post.run.status, GraphRunStatus::WaitingApproval);
+    assert_eq!(run_1_post.journal.len(), run_1_j_pre);
+    assert_eq!(run_2_post.journal.len(), run_2_j_pre);
+
+    let t1_atts = env
+        .app
+        .list_task_attempts(&env.ctx, &t1.task_id)
+        .expect("t1 atts");
+    assert_eq!(t1_atts.len(), 1);
+    assert_eq!(t1_atts[0].status, "WaitingApproval");
+    assert!(t1_atts[0].is_active);
+    assert!(env
+        .app
+        .list_task_attempts(&env.ctx, &t2.task_id)
+        .expect("t2 still 0 atts")
+        .is_empty());
+
+    let m_after_fail = env
+        .app
+        .get_mission(&env.ctx, &m.mission_id)
+        .expect("reload mission after fail");
+    assert_ne!(m_after_fail.mission.status, MissionStatus::Cancelled);
+    assert_ne!(m_after_fail.tasks[0].status, TaskStatus::Cancelled);
+    assert_ne!(m_after_fail.tasks[1].status, TaskStatus::Cancelled);
+
+    // Release competing lock and retry cancel_mission -> succeeds cleanly.
+    env.storage
+        .release_execution_lock(&run_2_key, "competing-t1-worker")
+        .expect("release run_2 lock");
+    let cancelled = env
+        .app
+        .cancel_mission(&env.ctx, &m.mission_id)
+        .expect("cancel succeeds after lock release");
+    assert_eq!(cancelled.mission.status, MissionStatus::Cancelled);
+    assert_eq!(cancelled.tasks[0].status, TaskStatus::Cancelled);
+    assert_eq!(cancelled.tasks[1].status, TaskStatus::Cancelled);
+    assert_eq!(
+        env.app
+            .get_graph_run(&env.ctx, &run_1)
+            .expect("run_1 cancelled")
+            .run
+            .status,
+        GraphRunStatus::Cancelled
+    );
+    assert_eq!(
+        env.app
+            .get_graph_run(&env.ctx, &run_2)
+            .expect("run_2 cancelled")
+            .run
+            .status,
+        GraphRunStatus::Cancelled
+    );
+    let t1_atts_final = env
+        .app
+        .list_task_attempts(&env.ctx, &t1.task_id)
+        .expect("t1 final atts");
+    assert_eq!(t1_atts_final[0].status, "Cancelled");
+    assert!(!t1_atts_final[0].is_active);
+    assert!(env
+        .app
+        .list_task_attempts(&env.ctx, &t2.task_id)
+        .expect("t2 still 0 atts final")
+        .is_empty());
+}
+
+#[test]
+fn mission_04_addendum_03_rs02_t2_lock_ordering_and_all_or_nothing_pre_acquisition() {
+    let env = TestEnv::new();
+    env.write_graph(
+        ".gantry/graphs/rs03_t2_gate.json",
+        &gate_then_echo_graph("rs03-t2-gate"),
+    );
+
+    let m = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS02-03-T2 Sorted Pre-Acquisition & All-or-Nothing Release".to_string(),
+                goal: "Acquire ascending run locks and release earlier lock on conflict"
+                    .to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m");
+    let t1 = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Orphan A".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_t2_gate.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t1");
+    let t2 = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m.mission_id.clone(),
+                seq_no: Some(2),
+                title: "Orphan B".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_t2_gate.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("create t2");
+
+    let run_a = env
+        .app
+        .start_graph_run(
+            &env.ctx,
+            StartGraphRunInput {
+                project_id: env.project_id.clone(),
+                task_id: Some(t1.task_id.clone()),
+                relative_path: Some(".gantry/graphs/rs03_t2_gate.json".to_string()),
+                raw_json: None,
+                inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("start run_a")
+        .run
+        .run_id;
+    let run_b = env
+        .app
+        .start_graph_run(
+            &env.ctx,
+            StartGraphRunInput {
+                project_id: env.project_id.clone(),
+                task_id: Some(t2.task_id.clone()),
+                relative_path: Some(".gantry/graphs/rs03_t2_gate.json".to_string()),
+                raw_json: None,
+                inputs: json!({}),
+                granted_permissions: vec![],
+            },
+        )
+        .expect("start run_b")
+        .run
+        .run_id;
+
+    let (earlier_run_id, later_run_id) = if run_a.as_str() <= run_b.as_str() {
+        (run_a, run_b)
+    } else {
+        (run_b, run_a)
+    };
+    let earlier_key = format!("run:{earlier_run_id}");
+    let later_key = format!("run:{later_run_id}");
+
+    // Hold ONLY the lexically LATER target lock so cancel_mission acquires earlier_run_id first,
+    // then encounters LOCK_CONFLICT on later_run_id and must deterministically release earlier_run_id.
+    let now_str = UtcTimestamp::now().to_rfc3339_utc();
+    env.storage
+        .acquire_execution_lock(
+            &later_key,
+            Some(&env.project_id),
+            "competing-t2-later",
+            120,
+            &now_str,
+        )
+        .expect("hold later lock");
+
+    let cancel_res = env.app.cancel_mission(&env.ctx, &m.mission_id);
+    match cancel_res {
+        Err(AppError::Conflict {
+            ref kind,
+            ref message,
+        }) => {
+            assert_eq!(kind, "ORPHAN_GRAPH_CANCEL_INCOMPLETE");
+            assert!(
+                message.contains(later_run_id.as_str()),
+                "expected conflict on lexically later run {later_run_id}, got: {message}"
+            );
+        }
+        other => panic!("expected Conflict(ORPHAN_GRAPH_CANCEL_INCOMPLETE), got {other:?}"),
+    }
+
+    // Earlier guard MUST have been released cleanly; later lock MUST remain intact.
+    assert!(
+        env.storage
+            .get_execution_lock_info(&earlier_key)
+            .expect("query earlier lock")
+            .is_none(),
+        "earlier lock guard must be released after conflict on later target"
+    );
+    let later_info = env
+        .storage
+        .get_execution_lock_info(&later_key)
+        .expect("query later lock")
+        .expect("later lock still present");
+    assert_eq!(later_info.owner_id, "competing-t2-later");
+
+    // Verify earlier lock can be immediately acquired externally (zero leak).
+    env.storage
+        .acquire_execution_lock(
+            &earlier_key,
+            Some(&env.project_id),
+            "probe-no-leak",
+            10,
+            &now_str,
+        )
+        .expect("earlier lock free to acquire");
+    env.storage
+        .release_execution_lock(&earlier_key, "probe-no-leak")
+        .expect("release probe");
+
+    // Neither GraphRun nor Mission/Task was partially cancelled.
+    assert_eq!(
+        env.app
+            .get_graph_run(&env.ctx, &earlier_run_id)
+            .expect("earlier intact")
+            .run
+            .status,
+        GraphRunStatus::WaitingApproval
+    );
+    assert_eq!(
+        env.app
+            .get_graph_run(&env.ctx, &later_run_id)
+            .expect("later intact")
+            .run
+            .status,
+        GraphRunStatus::WaitingApproval
+    );
+    let m_intact = env
+        .app
+        .get_mission(&env.ctx, &m.mission_id)
+        .expect("m intact");
+    assert_eq!(m_intact.mission.status, MissionStatus::Requested);
+    assert_eq!(m_intact.tasks[0].status, TaskStatus::Pending);
+    assert_eq!(m_intact.tasks[1].status, TaskStatus::Pending);
+
+    // Release later lock and verify clean cancellation succeeds.
+    env.storage
+        .release_execution_lock(&later_key, "competing-t2-later")
+        .expect("release later lock");
+    let cancelled = env
+        .app
+        .cancel_mission(&env.ctx, &m.mission_id)
+        .expect("cancel succeeds after later lock released");
+    assert_eq!(cancelled.mission.status, MissionStatus::Cancelled);
+    assert_eq!(cancelled.graph_runs.len(), 2);
+    assert!(cancelled
+        .graph_runs
+        .iter()
+        .all(|r| r.status == GraphRunStatus::Cancelled));
+}
+
+#[test]
+fn mission_04_addendum_03_rs02_t3_competing_resume_and_recover_blocked_while_cancel_owns_lock() {
+    let env = TestEnv::new();
+    let gate_then_write = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs03-t3-gate-write".to_string(),
+        name: "RS03 T3 Gate Then Write".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![
+            GraphNodeSpec {
+                node_id: "gate".to_string(),
+                display_name: "Approval Gate".to_string(),
+                node_type: GraphNodeType::ApprovalGateNode,
+                inputs: vec![],
+                outputs: vec![],
+                retry: RetryPolicy::default(),
+                config: NodeConfig::ApprovalGate {
+                    approval_mode: ApprovalMode::ExplicitGate,
+                    scope_summary: "Approve before non-idempotent write".to_string(),
+                    ttl_minutes: Some(30),
+                },
+            },
+            non_idemp_write_node("write_after_gate", RetryPolicy::default(), None),
+        ],
+        edges: vec![GraphEdgeSpec {
+            edge_id: "e1".to_string(),
+            from_node: "gate".to_string(),
+            from_port: "out".to_string(),
+            to_node: "write_after_gate".to_string(),
+            to_port: "in".to_string(),
+            kind: EdgeKind::Control,
+        }],
+    };
+    env.write_graph(".gantry/graphs/rs03_t3_gate_write.json", &gate_then_write);
+
+    let m = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS02-03-T3 Competing Resume/Recover Race Blocked".to_string(),
+                goal: "Hold run lock across cancel so competing resume/recover cannot drive run"
+                    .to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m");
+    let t = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Gate then non-idempotent write".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_t3_gate_write.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("create t");
+
+    let writes_before = env.tool_exec.workspace_write_count();
+    let orphan = env
+        .app
+        .start_graph_run(
+            &env.ctx,
+            StartGraphRunInput {
+                project_id: env.project_id.clone(),
+                task_id: Some(t.task_id.clone()),
+                relative_path: Some(".gantry/graphs/rs03_t3_gate_write.json".to_string()),
+                raw_json: None,
+                inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("start gate orphan");
+    assert_eq!(orphan.run.status, GraphRunStatus::WaitingApproval);
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before);
+
+    // Grant approval so a competing resume_graph_run would execute write_after_gate if unlocked!
+    let apr = &orphan.approvals[0];
+    env.app
+        .grant_approval(
+            &env.ctx,
+            GrantApprovalCommand {
+                approval_id: apr.approval_id.clone(),
+                expected_bound_hash: apr.bound_hash.clone(),
+                approval_mode: ApprovalMode::ExplicitGate,
+                rationale: "Authorized before competing cancel race".to_string(),
+            },
+        )
+        .expect("grant approval");
+
+    struct RaceVerifyHook<'a> {
+        app: &'a PlatformApp,
+        storage: &'a SqliteStorage,
+        tool_exec: &'a BuiltinToolExecutor,
+        run_id: gantry_domain::GraphRunId,
+        writes_before: u32,
+        fired: AtomicBool,
+    }
+
+    impl LoopFaultHook for RaceVerifyHook<'_> {
+        fn check(&self, point: LoopFaultPoint) -> AppResult<()> {
+            if point == LoopFaultPoint::AfterCancelLocksAcquiredBeforeCancel
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                let lock_key = format!("run:{}", self.run_id);
+                let held_info = self
+                    .storage
+                    .get_execution_lock_info(&lock_key)?
+                    .expect("cancel must already hold run lock at this hook");
+                assert!(
+                    held_info.owner_id.starts_with("loop:cancel:"),
+                    "unexpected owner: {}",
+                    held_info.owner_id
+                );
+
+                // Competing caller on another thread tries BOTH recover_graph_run and resume_graph_run.
+                let (rec_res, res_res) = std::thread::scope(|s| {
+                    let h = s.spawn(|| {
+                        let comp_ctx = RequestContext::for_cli("competing-racer");
+                        let rec = self.app.recover_graph_run(
+                            &comp_ctx,
+                            &self.run_id,
+                            vec!["workspace:write".to_string()],
+                        );
+                        let res = self.app.resume_graph_run(
+                            &comp_ctx,
+                            ResumeGraphRunInput {
+                                run_id: self.run_id.clone(),
+                                granted_permissions: vec!["workspace:write".to_string()],
+                                intervention_resolution: None,
+                            },
+                        );
+                        (rec, res)
+                    });
+                    h.join().expect("join competing thread")
+                });
+
+                assert!(
+                    matches!(rec_res, Err(AppError::Conflict { ref kind, .. }) if kind == "LOCK_CONFLICT"),
+                    "competing recover_graph_run MUST fail with LOCK_CONFLICT, got {rec_res:?}"
+                );
+                assert!(
+                    matches!(res_res, Err(AppError::Conflict { ref kind, .. }) if kind == "LOCK_CONFLICT"),
+                    "competing resume_graph_run MUST fail with LOCK_CONFLICT, got {res_res:?}"
+                );
+                assert_eq!(
+                    self.tool_exec.workspace_write_count(),
+                    self.writes_before,
+                    "competing caller must execute ZERO side effects while cancel holds run lock"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    let hook = RaceVerifyHook {
+        app: &env.app,
+        storage: &env.storage,
+        tool_exec: &env.tool_exec,
+        run_id: orphan.run.run_id.clone(),
+        writes_before,
+        fired: AtomicBool::new(false),
+    };
+
+    let cancelled = env
+        .app
+        .cancel_mission_with_fault_hook(&env.ctx, &m.mission_id, &hook)
+        .expect("cancel mission proceeds cleanly after blocking competitors");
+    assert!(hook.fired.load(Ordering::SeqCst));
+    assert_eq!(cancelled.mission.status, MissionStatus::Cancelled);
+    assert_eq!(cancelled.tasks[0].status, TaskStatus::Cancelled);
+    assert!(cancelled.attempts.is_empty());
+    assert_eq!(cancelled.graph_runs.len(), 1);
+    assert_eq!(cancelled.graph_runs[0].status, GraphRunStatus::Cancelled);
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before);
+
+    // Run lock MUST be released after cancellation completes.
+    assert!(env
+        .storage
+        .get_execution_lock_info(&format!("run:{}", orphan.run.run_id))
+        .expect("query released run lock")
+        .is_none());
+
+    // Post-cancel resume returns terminal Cancelled with zero side effects.
+    let post = env
+        .app
+        .resume_graph_run(
+            &env.ctx,
+            ResumeGraphRunInput {
+                run_id: orphan.run.run_id,
+                granted_permissions: vec!["workspace:write".to_string()],
+                intervention_resolution: None,
+            },
+        )
+        .expect("terminal Cancelled idempotent");
+    assert_eq!(post.run.status, GraphRunStatus::Cancelled);
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before);
+}
+
+#[test]
+fn mission_04_addendum_03_rs02_t4_terminal_runs_and_repeated_cancel_remain_stable() {
+    let env = TestEnv::new();
+    let write_graph = GraphDefinition {
+        schema_version: GRAPH_SCHEMA_VERSION,
+        graph_id: "m04-rs03-t4-write".to_string(),
+        name: "RS03 T4 Terminal Write".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        budget: GraphBudget::default(),
+        nodes: vec![non_idemp_write_node(
+            "write_once",
+            RetryPolicy::default(),
+            None,
+        )],
+        edges: vec![],
+    };
+    env.write_graph(".gantry/graphs/rs03_t4_write.json", &write_graph);
+
+    let m = env
+        .app
+        .create_mission(
+            &env.ctx,
+            CreateMissionInput {
+                project_id: env.project_id.clone(),
+                snapshot_id: Some(env.snapshot_id.clone()),
+                title: "RS02-03-T4 Terminal Run & Repeated Cancel Stability".to_string(),
+                goal: "Preserve already-terminal orphan hashes and cancel idempotently".to_string(),
+                retry_budget: 1,
+                default_validator_id: "harness_bundle".to_string(),
+                plan_origin: PlanOrigin::Manual,
+                execution_policy: MissionExecutionPolicy::default(),
+            },
+        )
+        .expect("create m");
+    let t = env
+        .app
+        .create_task(
+            &env.ctx,
+            CreateTaskInput {
+                mission_id: m.mission_id.clone(),
+                seq_no: Some(1),
+                title: "Already-terminal orphan".to_string(),
+                acceptance_criteria: String::new(),
+                max_attempts: 1,
+                validator_id: None,
+                validation_payload: json!({}),
+                graph_relative_path: Some(".gantry/graphs/rs03_t4_write.json".to_string()),
+                graph_inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("create t");
+
+    let writes_before = env.tool_exec.workspace_write_count();
+    let term_run = env
+        .app
+        .start_graph_run(
+            &env.ctx,
+            StartGraphRunInput {
+                project_id: env.project_id.clone(),
+                task_id: Some(t.task_id.clone()),
+                relative_path: Some(".gantry/graphs/rs03_t4_write.json".to_string()),
+                raw_json: None,
+                inputs: json!({}),
+                granted_permissions: vec!["workspace:write".to_string()],
+            },
+        )
+        .expect("start terminal write orphan");
+    assert_eq!(term_run.run.status, GraphRunStatus::Succeeded);
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before + 1);
+
+    let pre_journal_hashes: Vec<(i64, String, String)> = term_run
+        .journal
+        .iter()
+        .map(|j| (j.journal_seq, j.entry_type.clone(), j.entry_hash.clone()))
+        .collect();
+    let pre_cp_digests: Vec<(String, String)> = term_run
+        .checkpoints
+        .iter()
+        .map(|c| (c.checkpoint_id.to_string(), c.state_digest.clone()))
+        .collect();
+    let pre_inv_ids: Vec<String> = term_run
+        .tool_invocations
+        .iter()
+        .map(|i| i.invocation_id.to_string())
+        .collect();
+
+    // Cancel with idempotency key A, replay with key A, repeat with key B, repeat without key.
+    let mut ctx_a = env.ctx.clone();
+    ctx_a.idempotency_key = Some("rs02_t4_cancel_k_a".to_string());
+    let mut ctx_b = env.ctx.clone();
+    ctx_b.idempotency_key = Some("rs02_t4_cancel_k_b".to_string());
+
+    let c1 = env
+        .app
+        .cancel_mission(&ctx_a, &m.mission_id)
+        .expect("cancel k_a");
+    let c_replay = env
+        .app
+        .cancel_mission(&ctx_a, &m.mission_id)
+        .expect("replay k_a");
+    let c2 = env
+        .app
+        .cancel_mission(&ctx_b, &m.mission_id)
+        .expect("repeat k_b");
+    let c3 = env
+        .app
+        .cancel_mission(&env.ctx, &m.mission_id)
+        .expect("repeat no key");
+
+    for res in [&c1, &c_replay, &c2, &c3] {
+        assert_eq!(res.mission.status, MissionStatus::Cancelled);
+        assert_eq!(res.tasks[0].status, TaskStatus::Cancelled);
+        assert!(res.attempts.is_empty());
+        assert_eq!(res.graph_runs.len(), 1);
+        assert_eq!(res.graph_runs[0].status, GraphRunStatus::Succeeded);
+    }
+    assert_eq!(env.tool_exec.workspace_write_count(), writes_before + 1);
+
+    let post_run = env
+        .app
+        .get_graph_run(&env.ctx, &term_run.run.run_id)
+        .expect("reload terminal run");
+    assert_eq!(post_run.run.status, GraphRunStatus::Succeeded);
+    let post_journal_hashes: Vec<(i64, String, String)> = post_run
+        .journal
+        .iter()
+        .map(|j| (j.journal_seq, j.entry_type.clone(), j.entry_hash.clone()))
+        .collect();
+    let post_cp_digests: Vec<(String, String)> = post_run
+        .checkpoints
+        .iter()
+        .map(|c| (c.checkpoint_id.to_string(), c.state_digest.clone()))
+        .collect();
+    let post_inv_ids: Vec<String> = post_run
+        .tool_invocations
+        .iter()
+        .map(|i| i.invocation_id.to_string())
+        .collect();
+    assert_eq!(post_journal_hashes, pre_journal_hashes);
+    assert_eq!(post_cp_digests, pre_cp_digests);
+    assert_eq!(post_inv_ids, pre_inv_ids);
 }

@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::Duration;
 use gantry_domain::{
-    ApprovalRequestStatus, CorrelationId, EvaluationId, EvaluationVerdict, GraphRunStatus,
-    HarnessDiagnostic, MissionId, MissionStatus, ProjectId, ProjectStatus, TaskAttemptId, TaskId,
-    TaskStatus, UtcTimestamp, ValidationFileInput, ValidationReportId, ValidationStatus,
+    ApprovalRequestStatus, CorrelationId, EvaluationId, EvaluationVerdict, GraphRunId,
+    GraphRunStatus, HarnessDiagnostic, MissionId, MissionStatus, ProjectId, ProjectStatus,
+    TaskAttemptId, TaskId, TaskStatus, UtcTimestamp, ValidationFileInput, ValidationReportId,
+    ValidationStatus,
 };
 use gantry_graph::{canonicalize_json_value, sha256_prefixed, CheckpointPayload};
 use gantry_loop::{
@@ -40,6 +41,7 @@ use crate::ports::{LoopFaultHook, LoopFaultPoint};
 use crate::service::PlatformApp;
 
 const MISSION_LOCK_TTL_SECONDS: i64 = 120;
+const GRAPH_LOCK_TTL_SECONDS: i64 = 120;
 const IDEMPOTENCY_TTL_HOURS: i64 = 24;
 const DEFAULT_MAX_ADVANCE_STEPS: u32 = 32;
 
@@ -88,6 +90,123 @@ impl Drop for MissionLockGuard<'_> {
         let _ = self
             .storage
             .release_execution_lock(&self.resource_key, &self.owner_id);
+    }
+}
+
+struct GraphRunLockGuard<'a> {
+    storage: &'a dyn StoragePort,
+    resource_key: String,
+    owner_id: String,
+    fencing_token: i64,
+    released: bool,
+}
+
+impl<'a> GraphRunLockGuard<'a> {
+    fn acquire(
+        storage: &'a dyn StoragePort,
+        project_id: &ProjectId,
+        run_id: &GraphRunId,
+        owner_id: &str,
+    ) -> AppResult<Self> {
+        let resource_key = format!("run:{run_id}");
+        if let Some(info) = storage.get_execution_lock_info(&resource_key)? {
+            if UtcTimestamp::parse_rfc3339(&info.expires_at).is_err() {
+                return Err(AppError::Conflict {
+                    kind: "MALFORMED_EXECUTION_LOCK".to_string(),
+                    message: format!(
+                        "execution lock '{resource_key}' has malformed expires_at '{}'",
+                        info.expires_at
+                    ),
+                });
+            }
+        }
+        let now_str = UtcTimestamp::now().to_rfc3339_utc();
+        let fencing_token = storage.acquire_execution_lock(
+            &resource_key,
+            Some(project_id),
+            owner_id,
+            GRAPH_LOCK_TTL_SECONDS,
+            &now_str,
+        )?;
+        let guard = Self {
+            storage,
+            resource_key,
+            owner_id: owner_id.to_string(),
+            fencing_token,
+            released: false,
+        };
+        guard.verify()?;
+        Ok(guard)
+    }
+
+    fn verify(&self) -> AppResult<()> {
+        self.storage.verify_execution_lock_fencing(
+            &self.resource_key,
+            &self.owner_id,
+            self.fencing_token,
+        )?;
+        let info = self
+            .storage
+            .get_execution_lock_info(&self.resource_key)?
+            .ok_or_else(|| AppError::Conflict {
+                kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+                message: format!(
+                    "execution lock '{}' missing after fencing check",
+                    self.resource_key
+                ),
+            })?;
+        let valid_expiry = UtcTimestamp::parse_rfc3339(&info.expires_at)
+            .map(|exp| exp > UtcTimestamp::now())
+            .unwrap_or(false);
+        if info.owner_id != self.owner_id
+            || info.fencing_token != self.fencing_token
+            || !valid_expiry
+        {
+            return Err(AppError::Conflict {
+                kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+                message: format!(
+                    "execution lock '{}' ownership uncertain (owner='{}', expires_at='{}')",
+                    self.resource_key, info.owner_id, info.expires_at
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn release(mut self) -> AppResult<()> {
+        let verify_res = self.verify();
+        let rel_res = self
+            .storage
+            .release_execution_lock(&self.resource_key, &self.owner_id);
+        self.released = true;
+        verify_res?;
+        rel_res
+    }
+}
+
+impl Drop for GraphRunLockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self
+                .storage
+                .release_execution_lock(&self.resource_key, &self.owner_id);
+            self.released = true;
+        }
+    }
+}
+
+fn release_all_run_guards(guards: BTreeMap<String, GraphRunLockGuard<'_>>) -> AppResult<()> {
+    let mut first_err: Option<AppError> = None;
+    for (_, guard) in guards {
+        if let Err(err) = guard.release() {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -305,9 +424,28 @@ impl PlatformApp {
             Self::orphan_diagnostic_reason(&mission.mission_id, &orphan_task.task_id, orphan_run);
         let err_code = "ORPHAN_GRAPH_RUN_REQUIRES_INTERVENTION".to_string();
 
-        if !orphan_task.status.is_terminal() {
+        let mut task_cur = orphan_task.clone();
+        if !task_cur.status.is_terminal() {
+            if task_cur.status == TaskStatus::Pending {
+                task_cur = self.transition_task_status(
+                    &task_cur,
+                    TaskStatus::Queued,
+                    TaskStatePatch {
+                        task_id: task_cur.task_id.clone(),
+                        status: TaskStatus::Queued,
+                        attempt_count: None,
+                        latest_run_id: None,
+                        latest_evaluation_id: None,
+                        latest_validation_report_id: None,
+                        blocked_reason: None,
+                        last_error_code: None,
+                        last_error_message: None,
+                        now_utc: ts.clone(),
+                    },
+                )?;
+            }
             let task_patch = TaskStatePatch {
-                task_id: orphan_task.task_id.clone(),
+                task_id: task_cur.task_id.clone(),
                 status: TaskStatus::Blocked,
                 attempt_count: None,
                 latest_run_id: Some(Some(orphan_run.run_id.clone())),
@@ -318,9 +456,8 @@ impl PlatformApp {
                 last_error_message: Some(Some(reason.clone())),
                 now_utc: ts.clone(),
             };
-            if orphan_task.status != TaskStatus::Blocked {
-                let _ =
-                    self.transition_task_status(orphan_task, TaskStatus::Blocked, task_patch)?;
+            if task_cur.status != TaskStatus::Blocked {
+                let _ = self.transition_task_status(&task_cur, TaskStatus::Blocked, task_patch)?;
             } else {
                 let _ = self.storage.update_task_runtime_state(&task_patch)?;
             }
@@ -383,6 +520,178 @@ impl PlatformApp {
             &reason,
         );
         Ok(updated_mission)
+    }
+
+    #[allow(dead_code)]
+    fn is_graph_run_lock_active(&self, run_id: &GraphRunId) -> AppResult<bool> {
+        let lock_key = format!("run:{run_id}");
+        let now = UtcTimestamp::now();
+        Ok(self
+            .storage
+            .get_execution_lock_info(&lock_key)?
+            .map(|info| {
+                UtcTimestamp::parse_rfc3339(&info.expires_at)
+                    .map(|exp| exp > now)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false))
+    }
+
+    fn escalate_uncertain_orphan_cancel(
+        &self,
+        ctx: &RequestContext,
+        mission: &MissionSummary,
+        orphan_task: &TaskRecord,
+        orphan_run: &GraphRunSummary,
+        detail: &str,
+        lock: &MissionLockGuard<'_>,
+    ) -> AppError {
+        let reason = format!(
+            "Failed to confirm cancellation of orphan GraphRun '{}' (status={:?}) for Mission '{}' / Task '{}': {detail}",
+            orphan_run.run_id, orphan_run.status, mission.mission_id, orphan_task.task_id
+        );
+        let err_code = "ORPHAN_GRAPH_CANCEL_INCOMPLETE".to_string();
+        let ts = UtcTimestamp::now().to_rfc3339_utc();
+
+        if !mission.status.is_terminal() && mission.status != MissionStatus::Requested {
+            let _ = lock.verify();
+            let mut task_cur = orphan_task.clone();
+            if !task_cur.status.is_terminal() {
+                if task_cur.status == TaskStatus::Pending {
+                    if let Ok(queued) = self.transition_task_status(
+                        &task_cur,
+                        TaskStatus::Queued,
+                        TaskStatePatch {
+                            task_id: task_cur.task_id.clone(),
+                            status: TaskStatus::Queued,
+                            attempt_count: None,
+                            latest_run_id: None,
+                            latest_evaluation_id: None,
+                            latest_validation_report_id: None,
+                            blocked_reason: None,
+                            last_error_code: None,
+                            last_error_message: None,
+                            now_utc: ts.clone(),
+                        },
+                    ) {
+                        task_cur = queued;
+                    }
+                }
+                let task_patch = TaskStatePatch {
+                    task_id: task_cur.task_id.clone(),
+                    status: TaskStatus::Blocked,
+                    attempt_count: None,
+                    latest_run_id: Some(Some(orphan_run.run_id.clone())),
+                    latest_evaluation_id: None,
+                    latest_validation_report_id: None,
+                    blocked_reason: Some(Some(reason.clone())),
+                    last_error_code: Some(Some(err_code.clone())),
+                    last_error_message: Some(Some(reason.clone())),
+                    now_utc: ts.clone(),
+                };
+                if task_cur.status != TaskStatus::Blocked {
+                    let _ = self.transition_task_status(&task_cur, TaskStatus::Blocked, task_patch);
+                } else {
+                    let _ = self.storage.update_task_runtime_state(&task_patch);
+                }
+            }
+
+            let mission_patch = MissionStatePatch {
+                mission_id: mission.mission_id.clone(),
+                expected_version: Some(mission.version),
+                status: MissionStatus::Blocked,
+                plan_hash: None,
+                plan_frozen_at: None,
+                retries_used: None,
+                active_task_id: Some(Some(orphan_task.task_id.clone())),
+                pause_requested: None,
+                paused_from_status: None,
+                blocked_reason: Some(Some(reason.clone())),
+                last_error_code: Some(Some(err_code.clone())),
+                last_error_message: Some(Some(reason.clone())),
+                fencing_token: Some(lock.fencing_token),
+                started_at: None,
+                completed_at: None,
+                now_utc: ts,
+            };
+            if mission.status != MissionStatus::Blocked {
+                let _ = self.transition_mission_status(
+                    ctx,
+                    mission,
+                    MissionStatus::Blocked,
+                    Some(&reason),
+                    mission_patch,
+                );
+            } else {
+                let _ = self.storage.update_mission_runtime_state(&mission_patch);
+            }
+        }
+
+        self.emit_loop_event(
+            ctx,
+            &mission.project_id,
+            "RecoveryRequiredDetected",
+            mission.mission_id.as_str(),
+            &json!({
+                "mission_id": mission.mission_id,
+                "task_id": orphan_task.task_id,
+                "run_id": orphan_run.run_id,
+                "code": err_code,
+                "reason": reason,
+            }),
+        );
+        self.record_audit(
+            ctx,
+            Some(&mission.project_id),
+            "loop.cancel.orphan_failed",
+            orphan_run.run_id.as_str(),
+            "DENY",
+            "NeedsIntervention",
+            &reason,
+        );
+
+        AppError::Conflict {
+            kind: err_code,
+            message: reason,
+        }
+    }
+
+    fn is_retry_already_charged_for_task(
+        &self,
+        mission: &MissionSummary,
+        task: &TaskRecord,
+        attempts: &[TaskAttemptRecord],
+    ) -> AppResult<bool> {
+        if task.status != TaskStatus::Retrying || mission.retries_used == 0 {
+            return Ok(false);
+        }
+        let Some(latest_att) = attempts.last() else {
+            return Ok(false);
+        };
+        if latest_att.is_active {
+            return Ok(false);
+        }
+
+        let evals = self.storage.list_loop_evaluations(&mission.mission_id)?;
+        let eval_charged = evals.iter().rev().any(|ev| {
+            let matches_eval = task
+                .latest_evaluation_id
+                .as_ref()
+                .map(|id| id == &ev.evaluation_id)
+                .unwrap_or_else(|| {
+                    ev.task_id.as_ref() == Some(&task.task_id)
+                        && ev.attempt_no == latest_att.attempt_no
+                        && ev.run_id.as_ref() == Some(&latest_att.run_id)
+                });
+            matches_eval
+                && ev.verdict == EvaluationVerdict::RetryableFailure
+                && ev.retry_allowed
+                && ev.next_task_status == TaskStatus::Retrying
+        });
+
+        Ok(eval_charged
+            || (latest_att.status == "RetryableFailure"
+                && task.attempt_count == latest_att.attempt_no))
     }
 
     // ========================================================================
@@ -1126,6 +1435,39 @@ impl PlatformApp {
                 mission_id,
                 &owner_id,
             )?;
+
+            if let Some((orphan_task, orphan_run)) =
+                self.find_orphan_graph_run_for_mission(mission_id)?
+            {
+                let reason =
+                    Self::orphan_diagnostic_reason(mission_id, &orphan_task.task_id, &orphan_run);
+                self.emit_loop_event(
+                    ctx,
+                    &mission.project_id,
+                    "RecoveryRequiredDetected",
+                    mission.mission_id.as_str(),
+                    &json!({
+                        "mission_id": mission.mission_id,
+                        "task_id": orphan_task.task_id,
+                        "run_id": orphan_run.run_id,
+                        "code": "ORPHAN_GRAPH_RUN_REQUIRES_INTERVENTION",
+                        "reason": reason,
+                    }),
+                );
+                self.record_audit(
+                    ctx,
+                    Some(&mission.project_id),
+                    "loop.recovery.orphan_detected",
+                    orphan_run.run_id.as_str(),
+                    "DENY",
+                    "NeedsIntervention",
+                    &reason,
+                );
+                return Err(AppError::Conflict {
+                    kind: "NEEDS_INTERVENTION".to_string(),
+                    message: reason,
+                });
+            }
 
             // Phase: Requested -> Analyzing
             let now_str = UtcTimestamp::now().to_rfc3339_utc();
@@ -3219,18 +3561,44 @@ impl PlatformApp {
         ctx: &RequestContext,
         mission_id: &MissionId,
     ) -> AppResult<MissionDetail> {
+        #[cfg(feature = "test-fault-injection")]
+        {
+            self.cancel_mission_inner(ctx, mission_id, None)
+        }
+        #[cfg(not(feature = "test-fault-injection"))]
+        {
+            self.cancel_mission_inner(ctx, mission_id)
+        }
+    }
+
+    #[cfg(feature = "test-fault-injection")]
+    pub fn cancel_mission_with_fault_hook(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+        fault_hook: &dyn LoopFaultHook,
+    ) -> AppResult<MissionDetail> {
+        self.cancel_mission_inner(ctx, mission_id, Some(fault_hook))
+    }
+
+    fn cancel_mission_inner(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+        #[cfg(feature = "test-fault-injection")] fault_hook: Option<&dyn LoopFaultHook>,
+    ) -> AppResult<MissionDetail> {
         let payload = format!("cancel_mission:{mission_id}");
         self.execute_idempotent(ctx, "cancel_mission", &payload, || {
-            let mission = self.require_mission(mission_id)?;
-            if mission.status == MissionStatus::Cancelled {
+            let initial_mission = self.require_mission(mission_id)?;
+            if initial_mission.status == MissionStatus::Cancelled {
                 return self.get_mission_impl(ctx, mission_id);
             }
-            if mission.status.is_terminal() {
+            if initial_mission.status.is_terminal() {
                 return Err(AppError::Conflict {
                     kind: "MISSION_ALREADY_TERMINAL".to_string(),
                     message: format!(
                         "Mission {mission_id} is already in terminal state {:?}",
-                        mission.status
+                        initial_mission.status
                     ),
                 });
             }
@@ -3238,112 +3606,456 @@ impl PlatformApp {
             let owner_id = format!("loop:cancel:{}", ctx.correlation_id);
             let lock = MissionLockGuard::acquire(
                 &*self.storage,
-                &mission.project_id,
+                &initial_mission.project_id,
                 mission_id,
                 &owner_id,
             )?;
 
-            // Propagate cancellation to active GraphRun FIRST before labelling Mission Cancelled (§8.2).
-            let attempts = self.storage.list_task_attempts_for_mission(mission_id)?;
-            let now_str = UtcTimestamp::now().to_rfc3339_utc();
-            for att in attempts.iter().filter(|a| a.is_active) {
-                let run_detail = self.get_graph_run_impl(ctx, &att.run_id)?;
-                if !run_detail.run.status.is_terminal() {
-                    let cancelled_run = self.cancel_graph_run_impl(ctx, &att.run_id)?;
-                    if cancelled_run.run.status != GraphRunStatus::Cancelled {
-                        return Err(AppError::Conflict {
-                            kind: "GRAPH_CANCEL_INCOMPLETE".to_string(),
-                            message: format!(
-                                "GraphRun {} reached {:?} instead of Cancelled",
-                                att.run_id, cancelled_run.run.status
-                            ),
+            const MAX_CANCEL_LOCK_ROUNDS: usize = 3;
+            let run_lock_owner = format!("loop:cancel:{}:{}", ctx.client_id, ctx.correlation_id);
+
+            #[derive(Clone)]
+            struct CancelTarget {
+                run_id: GraphRunId,
+                active_attempt: Option<TaskAttemptRecord>,
+                orphan: Option<(TaskRecord, GraphRunSummary)>,
+            }
+
+            for round in 0..MAX_CANCEL_LOCK_ROUNDS {
+                lock.verify()?;
+                let mission = self.require_mission(mission_id)?;
+                if mission.status == MissionStatus::Cancelled {
+                    return self.get_mission_impl(ctx, mission_id);
+                }
+                if mission.status.is_terminal() {
+                    return Err(AppError::Conflict {
+                        kind: "MISSION_ALREADY_TERMINAL".to_string(),
+                        message: format!(
+                            "Mission {mission_id} reached terminal state {:?} concurrently",
+                            mission.status
+                        ),
+                    });
+                }
+
+                // Phase 1: Read-only discovery of all active attempts & non-terminal orphan GraphRuns.
+                let attempts = self.storage.list_task_attempts_for_mission(mission_id)?;
+                let tasks = self.storage.list_tasks_for_mission(mission_id)?;
+                let mut targets: BTreeMap<String, CancelTarget> = BTreeMap::new();
+                for att in attempts.iter().filter(|a| a.is_active) {
+                    targets
+                        .entry(att.run_id.as_str().to_string())
+                        .or_insert_with(|| CancelTarget {
+                            run_id: att.run_id.clone(),
+                            active_attempt: Some(att.clone()),
+                            orphan: None,
                         });
+                }
+                for t in &tasks {
+                    for orphan in self.storage.list_orphan_graph_runs_for_task(&t.task_id)? {
+                        if !orphan.status.is_terminal() {
+                            targets
+                                .entry(orphan.run_id.as_str().to_string())
+                                .or_insert_with(|| CancelTarget {
+                                    run_id: orphan.run_id.clone(),
+                                    active_attempt: None,
+                                    orphan: Some((t.clone(), orphan)),
+                                });
+                        }
                     }
                 }
-                let _ = self.storage.update_task_attempt(&TaskAttemptPatch {
-                    attempt_id: att.attempt_id.clone(),
-                    status: "Cancelled".to_string(),
-                    is_active: Some(false),
-                    validation_report_id: None,
-                    validation_status: None,
-                    validation_digest: None,
-                    evaluation_id: None,
-                    retry_safety_decision: Some(Some(RetrySafetyDecision::NotRetryable)),
-                    retry_safety_reason: Some(Some("Mission cancelled cooperatively".to_string())),
-                    retry_safety_evidence_json: None,
-                    error_code: Some(Some("Cancelled".to_string())),
-                    error_message: Some(Some("Mission cancelled by operator".to_string())),
-                    finished_at: Some(Some(now_str.clone())),
-                    now_utc: now_str.clone(),
-                })?;
-            }
 
-            let tasks = self.storage.list_tasks_for_mission(mission_id)?;
-            for t in &tasks {
-                if !t.status.is_terminal() {
-                    let _ = self.transition_task_status(
-                        t,
-                        TaskStatus::Cancelled,
-                        TaskStatePatch {
-                            task_id: t.task_id.clone(),
-                            status: TaskStatus::Cancelled,
-                            attempt_count: None,
-                            latest_run_id: None,
-                            latest_evaluation_id: None,
-                            latest_validation_report_id: None,
-                            blocked_reason: Some(None),
-                            last_error_code: Some(Some("Cancelled".to_string())),
-                            last_error_message: Some(Some("Mission cancelled".to_string())),
-                            now_utc: now_str.clone(),
-                        },
-                    )?;
+                // Phase 2: All-or-nothing pre-acquisition of EVERY run:{run_id} lock in ascending lexical order.
+                let mut run_guards: BTreeMap<String, GraphRunLockGuard<'_>> = BTreeMap::new();
+                for (run_key, target) in &targets {
+                    match GraphRunLockGuard::acquire(
+                        &*self.storage,
+                        &mission.project_id,
+                        &target.run_id,
+                        &run_lock_owner,
+                    ) {
+                        Ok(guard) => {
+                            run_guards.insert(run_key.clone(), guard);
+                        }
+                        Err(err) => {
+                            drop(run_guards);
+                            if let Some((ref task, ref run)) = target.orphan {
+                                return Err(self.escalate_uncertain_orphan_cancel(
+                                    ctx,
+                                    &mission,
+                                    task,
+                                    run,
+                                    &err.to_string(),
+                                    &lock,
+                                ));
+                            }
+                            return Err(AppError::Conflict {
+                                kind: "GRAPH_CANCEL_INCOMPLETE".to_string(),
+                                message: format!(
+                                    "cannot acquire execution lock for active GraphRun {}: {err}",
+                                    target.run_id
+                                ),
+                            });
+                        }
+                    }
                 }
+
+                // Phase 3: Revalidate under all owned run locks before performing ANY cancellation mutation.
+                lock.verify()?;
+                for guard in run_guards.values() {
+                    if let Err(err) = guard.verify() {
+                        drop(run_guards);
+                        if let Some((task, run)) = targets.values().find_map(|t| t.orphan.clone()) {
+                            return Err(self.escalate_uncertain_orphan_cancel(
+                                ctx,
+                                &mission,
+                                &task,
+                                &run,
+                                &err.to_string(),
+                                &lock,
+                            ));
+                        }
+                        return Err(err);
+                    }
+                }
+
+                let fresh_attempts = self.storage.list_task_attempts_for_mission(mission_id)?;
+                let fresh_tasks = self.storage.list_tasks_for_mission(mission_id)?;
+                let mut missing_target: Option<(Option<(TaskRecord, GraphRunSummary)>, GraphRunId)> =
+                    None;
+                for att in fresh_attempts.iter().filter(|a| a.is_active) {
+                    if !run_guards.contains_key(att.run_id.as_str()) {
+                        missing_target = Some((None, att.run_id.clone()));
+                        break;
+                    }
+                }
+                if missing_target.is_none() {
+                    'outer_check: for t in &fresh_tasks {
+                        for orphan in self.storage.list_orphan_graph_runs_for_task(&t.task_id)? {
+                            if !orphan.status.is_terminal()
+                                && !run_guards.contains_key(orphan.run_id.as_str())
+                            {
+                                missing_target =
+                                    Some((Some((t.clone(), orphan.clone())), orphan.run_id));
+                                break 'outer_check;
+                            }
+                        }
+                    }
+                }
+                if let Some((orphan_ctx, missing_run_id)) = missing_target {
+                    drop(run_guards);
+                    if round + 1 < MAX_CANCEL_LOCK_ROUNDS {
+                        continue;
+                    }
+                    if let Some((task, run)) = orphan_ctx {
+                        return Err(self.escalate_uncertain_orphan_cancel(
+                            ctx,
+                            &mission,
+                            &task,
+                            &run,
+                            "concurrently created orphan GraphRun could not be locked",
+                            &lock,
+                        ));
+                    }
+                    return Err(AppError::Conflict {
+                        kind: "GRAPH_CANCEL_INCOMPLETE".to_string(),
+                        message: format!(
+                            "concurrently created active GraphRun {missing_run_id} could not be locked"
+                        ),
+                    });
+                }
+
+                #[cfg(feature = "test-fault-injection")]
+                if let Some(hook) = fault_hook {
+                    if let Err(err) =
+                        hook.check(LoopFaultPoint::AfterCancelLocksAcquiredBeforeCancel)
+                    {
+                        drop(run_guards);
+                        return Err(err);
+                    }
+                }
+
+                // Phase 4 (Step A & Step B): Cancel non-terminal targets under owned locks and verify terminal status.
+                let now_str = UtcTimestamp::now().to_rfc3339_utc();
+                for target in targets.values() {
+                    let Some(ref att) = target.active_attempt else {
+                        continue;
+                    };
+                    let guard =
+                        run_guards
+                            .get(att.run_id.as_str())
+                            .ok_or_else(|| AppError::Conflict {
+                                kind: "GRAPH_CANCEL_INCOMPLETE".to_string(),
+                                message: format!(
+                                    "missing lock guard for active GraphRun {}",
+                                    att.run_id
+                                ),
+                            })?;
+                    guard.verify()?;
+                    let run_detail = self.get_graph_run_impl(ctx, &att.run_id)?;
+                    if !run_detail.run.status.is_terminal() {
+                        match self.cancel_graph_run_impl(ctx, &att.run_id) {
+                            Ok(_) => {}
+                            Err(AppError::Conflict { ref kind, .. })
+                                if kind == "RUN_ALREADY_TERMINAL" => {}
+                            Err(err) => return Err(err),
+                        }
+                        guard.verify()?;
+                        let verified = self.get_graph_run_impl(ctx, &att.run_id)?;
+                        if !verified.run.status.is_terminal() {
+                            return Err(AppError::Conflict {
+                                kind: "GRAPH_CANCEL_INCOMPLETE".to_string(),
+                                message: format!(
+                                    "GraphRun {} reached {:?} instead of verified terminal status",
+                                    att.run_id, verified.run.status
+                                ),
+                            });
+                        }
+                    }
+                    let _ = self.storage.update_task_attempt(&TaskAttemptPatch {
+                        attempt_id: att.attempt_id.clone(),
+                        status: "Cancelled".to_string(),
+                        is_active: Some(false),
+                        validation_report_id: None,
+                        validation_status: None,
+                        validation_digest: None,
+                        evaluation_id: None,
+                        retry_safety_decision: Some(Some(RetrySafetyDecision::NotRetryable)),
+                        retry_safety_reason: Some(Some(
+                            "Mission cancelled cooperatively".to_string(),
+                        )),
+                        retry_safety_evidence_json: None,
+                        error_code: Some(Some("Cancelled".to_string())),
+                        error_message: Some(Some("Mission cancelled by operator".to_string())),
+                        finished_at: Some(Some(now_str.clone())),
+                        now_utc: now_str.clone(),
+                    })?;
+                }
+
+                for (run_key, target) in &targets {
+                    let Some((ref task, _)) = target.orphan else {
+                        continue;
+                    };
+                    let Some(guard) = run_guards.get(run_key) else {
+                        return Err(self.escalate_uncertain_orphan_cancel(
+                            ctx,
+                            &mission,
+                            task,
+                            &target
+                                .orphan
+                                .as_ref()
+                                .expect("orphan present")
+                                .1,
+                            "missing lock guard for orphan GraphRun",
+                            &lock,
+                        ));
+                    };
+                    if let Err(err) = guard.verify() {
+                        drop(run_guards);
+                        let (_, ref orig_run) =
+                            target.orphan.as_ref().expect("orphan present");
+                        return Err(self.escalate_uncertain_orphan_cancel(
+                            ctx,
+                            &mission,
+                            task,
+                            orig_run,
+                            &err.to_string(),
+                            &lock,
+                        ));
+                    }
+
+                    let fresh_detail = self.get_graph_run_impl(ctx, &target.run_id)?;
+                    if fresh_detail.run.status.is_terminal() {
+                        continue;
+                    }
+
+                    #[cfg(feature = "test-fault-injection")]
+                    if let Some(hook) = fault_hook {
+                        if let Err(err) = hook.check(LoopFaultPoint::FailOrphanGraphRunCancel) {
+                            drop(run_guards);
+                            return Err(self.escalate_uncertain_orphan_cancel(
+                                ctx,
+                                &mission,
+                                task,
+                                &fresh_detail.run,
+                                &err.to_string(),
+                                &lock,
+                            ));
+                        }
+                    }
+
+                    match self.cancel_graph_run_impl(ctx, &target.run_id) {
+                        Ok(_) => {}
+                        Err(AppError::Conflict { ref kind, .. })
+                            if kind == "RUN_ALREADY_TERMINAL" => {}
+                        Err(err) => {
+                            drop(run_guards);
+                            return Err(self.escalate_uncertain_orphan_cancel(
+                                ctx,
+                                &mission,
+                                task,
+                                &fresh_detail.run,
+                                &err.to_string(),
+                                &lock,
+                            ));
+                        }
+                    }
+
+                    if let Err(err) = guard.verify() {
+                        drop(run_guards);
+                        return Err(self.escalate_uncertain_orphan_cancel(
+                            ctx,
+                            &mission,
+                            task,
+                            &fresh_detail.run,
+                            &err.to_string(),
+                            &lock,
+                        ));
+                    }
+                    let verified = self.get_graph_run_impl(ctx, &target.run_id)?;
+                    if !verified.run.status.is_terminal() {
+                        drop(run_guards);
+                        return Err(self.escalate_uncertain_orphan_cancel(
+                            ctx,
+                            &mission,
+                            task,
+                            &verified.run,
+                            "orphan GraphRun did not reach verified terminal status after cancel",
+                            &lock,
+                        ));
+                    }
+                    self.record_audit(
+                        ctx,
+                        Some(&mission.project_id),
+                        "loop.cancel.orphan_propagated",
+                        target.run_id.as_str(),
+                        "ALLOW",
+                        verified.run.status.as_str(),
+                        "orphan GraphRun cancelled during Mission cancel",
+                    );
+                }
+
+                // Phase 5: Final orphan-set verification immediately before Step C.
+                let final_tasks = self.storage.list_tasks_for_mission(mission_id)?;
+                let mut late_orphan: Option<(TaskRecord, GraphRunSummary)> = None;
+                'late_scan: for t in &final_tasks {
+                    for orphan in self.storage.list_orphan_graph_runs_for_task(&t.task_id)? {
+                        if !orphan.status.is_terminal() {
+                            late_orphan = Some((t.clone(), orphan));
+                            break 'late_scan;
+                        }
+                    }
+                }
+                if let Some((task, orphan)) = late_orphan {
+                    drop(run_guards);
+                    if round + 1 < MAX_CANCEL_LOCK_ROUNDS {
+                        continue;
+                    }
+                    return Err(self.escalate_uncertain_orphan_cancel(
+                        ctx,
+                        &mission,
+                        &task,
+                        &orphan,
+                        "non-terminal orphan GraphRun appeared before Mission finalization",
+                        &lock,
+                    ));
+                }
+
+                lock.verify()?;
+                if let Some((failed_key, err)) = run_guards
+                    .iter()
+                    .find_map(|(k, guard)| guard.verify().err().map(|e| (k.clone(), e)))
+                {
+                    drop(run_guards);
+                    if let Some(target) = targets.get(&failed_key) {
+                        if let Some((ref task, ref run)) = target.orphan {
+                            return Err(self.escalate_uncertain_orphan_cancel(
+                                ctx,
+                                &mission,
+                                task,
+                                run,
+                                &err.to_string(),
+                                &lock,
+                            ));
+                        }
+                    }
+                    return Err(err);
+                }
+
+                // Step C: All run locks verified; mark non-terminal Tasks and Mission Cancelled.
+                let step_c_ts = UtcTimestamp::now().to_rfc3339_utc();
+                for t in &final_tasks {
+                    if !t.status.is_terminal() {
+                        let _ = self.transition_task_status(
+                            t,
+                            TaskStatus::Cancelled,
+                            TaskStatePatch {
+                                task_id: t.task_id.clone(),
+                                status: TaskStatus::Cancelled,
+                                attempt_count: None,
+                                latest_run_id: None,
+                                latest_evaluation_id: None,
+                                latest_validation_report_id: None,
+                                blocked_reason: Some(None),
+                                last_error_code: Some(Some("Cancelled".to_string())),
+                                last_error_message: Some(Some("Mission cancelled".to_string())),
+                                now_utc: step_c_ts.clone(),
+                            },
+                        )?;
+                    }
+                }
+
+                let _ = self.transition_mission_status(
+                    ctx,
+                    &mission,
+                    MissionStatus::Cancelled,
+                    Some("Mission cancelled by operator"),
+                    MissionStatePatch {
+                        mission_id: mission.mission_id.clone(),
+                        expected_version: Some(mission.version),
+                        status: MissionStatus::Cancelled,
+                        plan_hash: None,
+                        plan_frozen_at: None,
+                        retries_used: None,
+                        active_task_id: Some(None),
+                        pause_requested: Some(false),
+                        paused_from_status: Some(None),
+                        blocked_reason: Some(None),
+                        last_error_code: Some(Some("Cancelled".to_string())),
+                        last_error_message: Some(Some("Cancelled by operator".to_string())),
+                        fencing_token: Some(lock.fencing_token),
+                        started_at: None,
+                        completed_at: Some(Some(step_c_ts.clone())),
+                        now_utc: step_c_ts,
+                    },
+                )?;
+
+                self.record_audit(
+                    ctx,
+                    Some(&mission.project_id),
+                    "mission.cancel",
+                    mission.mission_id.as_str(),
+                    "ALLOW",
+                    "Cancelled",
+                    "cooperative cancellation",
+                );
+                self.emit_loop_event(
+                    ctx,
+                    &mission.project_id,
+                    "MissionCancelled",
+                    mission.mission_id.as_str(),
+                    &json!({ "mission_id": mission.mission_id }),
+                );
+
+                release_all_run_guards(run_guards)?;
+                return self.get_mission_impl(ctx, mission_id);
             }
 
-            lock.verify()?;
-            let _ = self.transition_mission_status(
-                ctx,
-                &mission,
-                MissionStatus::Cancelled,
-                Some("Mission cancelled by operator"),
-                MissionStatePatch {
-                    mission_id: mission.mission_id.clone(),
-                    expected_version: Some(mission.version),
-                    status: MissionStatus::Cancelled,
-                    plan_hash: None,
-                    plan_frozen_at: None,
-                    retries_used: None,
-                    active_task_id: Some(None),
-                    pause_requested: Some(false),
-                    paused_from_status: Some(None),
-                    blocked_reason: Some(None),
-                    last_error_code: Some(Some("Cancelled".to_string())),
-                    last_error_message: Some(Some("Cancelled by operator".to_string())),
-                    fencing_token: Some(lock.fencing_token),
-                    started_at: None,
-                    completed_at: Some(Some(now_str.clone())),
-                    now_utc: now_str,
-                },
-            )?;
-
-            self.record_audit(
-                ctx,
-                Some(&mission.project_id),
-                "mission.cancel",
-                mission.mission_id.as_str(),
-                "ALLOW",
-                "Cancelled",
-                "cooperative cancellation",
-            );
-            self.emit_loop_event(
-                ctx,
-                &mission.project_id,
-                "MissionCancelled",
-                mission.mission_id.as_str(),
-                &json!({ "mission_id": mission.mission_id }),
-            );
-
-            self.get_mission_impl(ctx, mission_id)
+            Err(AppError::Conflict {
+                kind: "ORPHAN_GRAPH_CANCEL_INCOMPLETE".to_string(),
+                message: format!(
+                    "Mission {mission_id} cancellation exceeded lock acquisition convergence rounds"
+                ),
+            })
         })
     }
 
@@ -3436,10 +4148,30 @@ impl PlatformApp {
     ) -> AppResult<MissionDetail> {
         let payload = serde_json::to_string(&req).unwrap_or_default();
         self.execute_idempotent(ctx, "request_task_retry", &payload, || {
+            let initial_task = self.require_task(&req.task_id)?;
+            let initial_mission = self.require_mission(&initial_task.mission_id)?;
+            self.require_active_available_project(&initial_mission.project_id, "retry task")?;
+
+            if initial_mission.status.is_terminal() || initial_task.status.is_terminal() {
+                return Err(AppError::Conflict {
+                    kind: "TASK_OR_MISSION_TERMINAL".to_string(),
+                    message: format!(
+                        "cannot schedule explicit retry when Task={:?}, Mission={:?}",
+                        initial_task.status, initial_mission.status
+                    ),
+                });
+            }
+
+            let owner_id = format!("loop:retry:{}", ctx.correlation_id);
+            let lock = MissionLockGuard::acquire(
+                &*self.storage,
+                &initial_mission.project_id,
+                &initial_mission.mission_id,
+                &owner_id,
+            )?;
+
             let task = self.require_task(&req.task_id)?;
             let mission = self.require_mission(&task.mission_id)?;
-            self.require_active_available_project(&mission.project_id, "retry task")?;
-
             if mission.status.is_terminal() || task.status.is_terminal() {
                 return Err(AppError::Conflict {
                     kind: "TASK_OR_MISSION_TERMINAL".to_string(),
@@ -3450,10 +4182,20 @@ impl PlatformApp {
                 });
             }
 
+            let attempts = self.storage.list_task_attempts_for_task(&task.task_id)?;
             let inspection = self.inspect_retry_safety_impl(ctx, &task.task_id)?;
+            let retry_already_charged =
+                self.is_retry_already_charged_for_task(&mission, &task, &attempts)?;
+
+            let mission_budget_ok = if retry_already_charged {
+                mission.retries_used <= mission.retry_budget
+            } else {
+                inspection.remaining_mission_retry_budget > 0
+            };
+
             if inspection.assessment.decision != RetrySafetyDecision::SafeToRetry
                 || inspection.remaining_task_attempts == 0
-                || inspection.remaining_mission_retry_budget == 0
+                || !mission_budget_ok
             {
                 self.emit_loop_event(
                     ctx,
@@ -3480,22 +4222,53 @@ impl PlatformApp {
                 return Err(AppError::PolicyViolation {
                     rule: "RETRY_NOT_SAFE_OR_BUDGET_EXHAUSTED".to_string(),
                     message: format!(
-                        "Retry denied ({:?}, task_remaining={}, mission_remaining={}): {}",
+                        "Retry denied ({:?}, task_remaining={}, mission_remaining={}, already_charged={}): {}",
                         inspection.assessment.decision,
                         inspection.remaining_task_attempts,
                         inspection.remaining_mission_retry_budget,
+                        retry_already_charged,
                         inspection.assessment.reason
                     ),
                 });
             }
 
-            let owner_id = format!("loop:retry:{}", ctx.correlation_id);
-            let lock = MissionLockGuard::acquire(
-                &*self.storage,
-                &mission.project_id,
-                &mission.mission_id,
-                &owner_id,
-            )?;
+            if attempts.iter().any(|a| a.is_active) {
+                self.emit_loop_event(
+                    ctx,
+                    &mission.project_id,
+                    "RetryDenied",
+                    task.task_id.as_str(),
+                    &json!({
+                        "mission_id": mission.mission_id,
+                        "task_id": task.task_id,
+                        "decision": "Conflict",
+                        "reason_code": "ACTIVE_ATTEMPT_EXISTS",
+                        "reason": "Task already has an active attempt",
+                    }),
+                );
+                self.record_audit(
+                    ctx,
+                    Some(&mission.project_id),
+                    "loop.retry.denied",
+                    task.task_id.as_str(),
+                    "DENY",
+                    "ACTIVE_ATTEMPT_EXISTS",
+                    "Task already has an active attempt",
+                );
+                return Err(AppError::Conflict {
+                    kind: "ACTIVE_ATTEMPT_EXISTS".to_string(),
+                    message: format!(
+                        "Task {} already has an active attempt in progress",
+                        task.task_id
+                    ),
+                });
+            }
+
+            let (retries_used_patch, effective_retries_used) = if retry_already_charged {
+                (None, mission.retries_used)
+            } else {
+                (Some(mission.retries_used + 1), mission.retries_used + 1)
+            };
 
             let ts = UtcTimestamp::now().to_rfc3339_utc();
             let _ = self.transition_task_status(
@@ -3514,19 +4287,15 @@ impl PlatformApp {
                     now_utc: ts.clone(),
                 },
             )?;
-            let next_retries = mission.retries_used + 1;
-            let m_retrying = self.transition_mission_status(
-                ctx,
-                &mission,
-                MissionStatus::Retrying,
-                Some("Explicit safe retry requested"),
-                MissionStatePatch {
+
+            if mission.status == MissionStatus::Executing && retry_already_charged {
+                let _ = self.storage.update_mission_runtime_state(&MissionStatePatch {
                     mission_id: mission.mission_id.clone(),
                     expected_version: Some(mission.version),
-                    status: MissionStatus::Retrying,
+                    status: MissionStatus::Executing,
                     plan_hash: None,
                     plan_frozen_at: None,
-                    retries_used: Some(next_retries),
+                    retries_used: None,
                     active_task_id: Some(Some(task.task_id.clone())),
                     pause_requested: Some(false),
                     paused_from_status: Some(None),
@@ -3536,33 +4305,64 @@ impl PlatformApp {
                     fencing_token: Some(lock.fencing_token),
                     started_at: None,
                     completed_at: None,
-                    now_utc: ts.clone(),
-                },
-            )?;
-            let _ = self.transition_mission_status(
-                ctx,
-                &m_retrying,
-                MissionStatus::Executing,
-                Some("Starting explicit retry attempt"),
-                MissionStatePatch {
-                    mission_id: m_retrying.mission_id.clone(),
-                    expected_version: Some(m_retrying.version),
-                    status: MissionStatus::Executing,
-                    plan_hash: None,
-                    plan_frozen_at: None,
-                    retries_used: None,
-                    active_task_id: Some(Some(task.task_id.clone())),
-                    pause_requested: None,
-                    paused_from_status: None,
-                    blocked_reason: None,
-                    last_error_code: None,
-                    last_error_message: None,
-                    fencing_token: None,
-                    started_at: None,
-                    completed_at: None,
                     now_utc: ts,
-                },
-            )?;
+                })?;
+            } else {
+                let reason = if retry_already_charged {
+                    "Resuming already-approved safe retry"
+                } else {
+                    "Explicit safe retry requested"
+                };
+                let m_retrying = self.transition_mission_status(
+                    ctx,
+                    &mission,
+                    MissionStatus::Retrying,
+                    Some(reason),
+                    MissionStatePatch {
+                        mission_id: mission.mission_id.clone(),
+                        expected_version: Some(mission.version),
+                        status: MissionStatus::Retrying,
+                        plan_hash: None,
+                        plan_frozen_at: None,
+                        retries_used: retries_used_patch,
+                        active_task_id: Some(Some(task.task_id.clone())),
+                        pause_requested: Some(false),
+                        paused_from_status: Some(None),
+                        blocked_reason: Some(None),
+                        last_error_code: None,
+                        last_error_message: None,
+                        fencing_token: Some(lock.fencing_token),
+                        started_at: None,
+                        completed_at: None,
+                        now_utc: ts.clone(),
+                    },
+                )?;
+                let _ = self.transition_mission_status(
+                    ctx,
+                    &m_retrying,
+                    MissionStatus::Executing,
+                    Some("Starting explicit retry attempt"),
+                    MissionStatePatch {
+                        mission_id: m_retrying.mission_id.clone(),
+                        expected_version: Some(m_retrying.version),
+                        status: MissionStatus::Executing,
+                        plan_hash: None,
+                        plan_frozen_at: None,
+                        retries_used: None,
+                        active_task_id: Some(Some(task.task_id.clone())),
+                        pause_requested: None,
+                        paused_from_status: None,
+                        blocked_reason: None,
+                        last_error_code: None,
+                        last_error_message: None,
+                        fencing_token: None,
+                        started_at: None,
+                        completed_at: None,
+                        now_utc: ts,
+                    },
+                )?;
+            }
+
             self.emit_loop_event(
                 ctx,
                 &mission.project_id,
@@ -3571,6 +4371,8 @@ impl PlatformApp {
                 &json!({
                     "mission_id": mission.mission_id,
                     "task_id": task.task_id,
+                    "retries_used": effective_retries_used,
+                    "already_charged": retry_already_charged,
                     "rationale": req.rationale,
                 }),
             );
@@ -3641,7 +4443,7 @@ impl PlatformApp {
         let missions = self.storage.list_missions(project_id)?;
         let mut candidates = Vec::new();
         for m in missions {
-            if m.status == MissionStatus::Requested || m.status.is_terminal() {
+            if m.status.is_terminal() {
                 continue;
             }
             if let Some((orphan_task, orphan_run)) =
@@ -3661,6 +4463,9 @@ impl PlatformApp {
                         &orphan_run,
                     ),
                 });
+                continue;
+            }
+            if m.status == MissionStatus::Requested {
                 continue;
             }
             let attempts = self.storage.list_task_attempts_for_mission(&m.mission_id)?;
@@ -3745,7 +4550,45 @@ impl PlatformApp {
         let payload = format!("recover_mission:{mission_id}");
         self.execute_idempotent(ctx, "recover_mission", &payload, || {
             let mut mission = self.require_mission(mission_id)?;
-            if mission.status.is_terminal() || mission.status == MissionStatus::Requested {
+            if mission.status.is_terminal() {
+                return self.get_mission_impl(ctx, mission_id);
+            }
+            if mission.status == MissionStatus::Requested {
+                if let Some((orphan_task, orphan_run)) =
+                    self.find_orphan_graph_run_for_mission(mission_id)?
+                {
+                    let reason = Self::orphan_diagnostic_reason(
+                        mission_id,
+                        &orphan_task.task_id,
+                        &orphan_run,
+                    );
+                    self.emit_loop_event(
+                        ctx,
+                        &mission.project_id,
+                        "RecoveryRequiredDetected",
+                        mission.mission_id.as_str(),
+                        &json!({
+                            "mission_id": mission.mission_id,
+                            "task_id": orphan_task.task_id,
+                            "run_id": orphan_run.run_id,
+                            "code": "ORPHAN_GRAPH_RUN_REQUIRES_INTERVENTION",
+                            "reason": reason,
+                        }),
+                    );
+                    self.record_audit(
+                        ctx,
+                        Some(&mission.project_id),
+                        "loop.recovery.orphan_detected",
+                        orphan_run.run_id.as_str(),
+                        "DENY",
+                        "NeedsIntervention",
+                        &reason,
+                    );
+                    return Err(AppError::Conflict {
+                        kind: "NEEDS_INTERVENTION".to_string(),
+                        message: reason,
+                    });
+                }
                 return self.get_mission_impl(ctx, mission_id);
             }
             self.require_active_available_project(&mission.project_id, "recover mission")?;

@@ -801,6 +801,8 @@ impl GraphFaultHook for NoopGraphFaultHook {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopFaultPoint {
     AfterGraphRunBeforeInsertTaskAttempt,
+    FailOrphanGraphRunCancel,
+    AfterCancelLocksAcquiredBeforeCancel,
 }
 
 #[cfg(feature = "test-fault-injection")]
