@@ -1,7 +1,13 @@
 use gantry_domain::{
     ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ChangeItemId, ChangeOperationKind,
-    ChangeRequestId, ChangeRequestStatus, HarnessSnapshotId, ItemApplyState, PlanOrigin, ProjectId,
-    ProjectStatus, ScanId, UtcTimestamp, ValidationReportId, ValidationStatus,
+    ChangeRequestId, ChangeRequestStatus, CheckpointId, GraphRunId, GraphRunStatus,
+    HarnessSnapshotId, ItemApplyState, NodeExecutionId, NodeExecutionStatus, PlanOrigin, ProjectId,
+    ProjectStatus, ScanId, SideEffectClass, ToolInvocationId, UtcTimestamp, ValidationReportId,
+    ValidationStatus,
+};
+use gantry_graph::{
+    AgentProviderProfile, GraphNodeType, GraphRunUsage, ProviderAvailability, ToolAvailability,
+    ToolDefinition,
 };
 use gantry_harness::{ClassifiedArtifact, HarnessSourceFile};
 use serde::{Deserialize, Serialize};
@@ -12,6 +18,10 @@ use crate::dto::{
     JournalEntryRecord, ProjectRecord,
 };
 use crate::error::AppResult;
+use crate::graph_dto::{
+    CheckpointRecord, EventEnvelope, GraphNodeExecutionRecord, GraphRunSummary,
+    ToolInvocationRecord,
+};
 
 /// Platform metadata returned by `GetPlatformInfo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,4 +423,300 @@ pub trait StoragePort: Send + Sync {
         limit: usize,
     ) -> AppResult<Vec<AuditEventRecord>>;
     fn append_event_stream(&self, row: &NewEventStreamRow) -> AppResult<i64>;
+
+    // ========================================================================
+    // Mission 03: Graph Runtime, Checkpoints, Tool Registry, Provider Profiles,
+    // Event Cursors & Idempotency Keys
+    // ========================================================================
+    fn poll_event_stream(
+        &self,
+        project_id: Option<&ProjectId>,
+        after_seq: i64,
+        limit: usize,
+    ) -> AppResult<(Vec<EventEnvelope>, i64)>;
+
+    fn check_or_begin_idempotency(
+        &self,
+        idempotency_key: &str,
+        command_name: &str,
+        request_hash: &str,
+        now_utc: &str,
+        expires_at: &str,
+    ) -> AppResult<IdempotencyCheckOutcome>;
+    fn complete_idempotency(
+        &self,
+        idempotency_key: &str,
+        status: &str,
+        response_json: Option<&str>,
+    ) -> AppResult<()>;
+
+    fn verify_execution_lock_fencing(
+        &self,
+        resource_key: &str,
+        owner_id: &str,
+        expected_fencing_token: i64,
+    ) -> AppResult<()>;
+    fn get_execution_lock_info(&self, resource_key: &str) -> AppResult<Option<ExecutionLockInfo>>;
+
+    // Graph Runs & Immutable Snapshots
+    fn insert_graph_run(&self, row: &NewGraphRunRow) -> AppResult<GraphRunSummary>;
+    fn get_graph_run_snapshot(&self, run_id: &GraphRunId)
+        -> AppResult<Option<GraphRunSnapshotRow>>;
+    fn list_graph_runs(&self, project_id: Option<&ProjectId>) -> AppResult<Vec<GraphRunSummary>>;
+    #[allow(clippy::too_many_arguments)]
+    fn update_graph_run_state(
+        &self,
+        run_id: &GraphRunId,
+        status: GraphRunStatus,
+        current_seq: i64,
+        usage: &GraphRunUsage,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        intervention_reason: Option<&str>,
+        fencing_token: Option<i64>,
+        now_utc: &str,
+    ) -> AppResult<()>;
+
+    // Graph Node Executions
+    fn insert_node_execution(
+        &self,
+        row: &NewNodeExecutionRow,
+    ) -> AppResult<GraphNodeExecutionRecord>;
+    #[allow(clippy::too_many_arguments)]
+    fn update_node_execution(
+        &self,
+        node_exec_id: &NodeExecutionId,
+        status: NodeExecutionStatus,
+        output_digest: Option<&str>,
+        output_json: Option<&str>,
+        duration_ms: Option<u64>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        provider_usage_json: Option<&str>,
+        finished_at: Option<&str>,
+        now_utc: &str,
+    ) -> AppResult<()>;
+    fn list_node_executions(&self, run_id: &GraphRunId)
+        -> AppResult<Vec<GraphNodeExecutionRecord>>;
+
+    // Tool Invocations & Validation Reports (Graph Run Scope)
+    fn insert_tool_invocation(&self, row: &NewToolInvocationRow)
+        -> AppResult<ToolInvocationRecord>;
+    fn list_tool_invocations(&self, run_id: &GraphRunId) -> AppResult<Vec<ToolInvocationRecord>>;
+    fn insert_run_validation_report(&self, row: &NewRunValidationReportRow) -> AppResult<()>;
+
+    // Checkpoints, Journal & Graph Approvals
+    fn insert_checkpoint(&self, row: &NewCheckpointRow) -> AppResult<CheckpointRecord>;
+    fn list_checkpoints(&self, run_id: &GraphRunId) -> AppResult<Vec<CheckpointRecord>>;
+    fn append_graph_journal(
+        &self,
+        run_id: &GraphRunId,
+        entry_type: &str,
+        payload_json: &str,
+        recorded_at: &str,
+    ) -> AppResult<JournalEntryRecord>;
+    fn list_graph_journal(&self, run_id: &GraphRunId) -> AppResult<Vec<JournalEntryRecord>>;
+    fn create_node_approval_request(
+        &self,
+        row: &NewNodeApprovalRequestRow,
+    ) -> AppResult<ApprovalRequestRecord>;
+    fn list_approvals_for_run(&self, run_id: &GraphRunId) -> AppResult<Vec<ApprovalRequestRecord>>;
+    fn list_recovery_graph_runs(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<GraphRunSummary>>;
+
+    // Tool Registry
+    fn upsert_tool_definition(
+        &self,
+        tool: &ToolDefinition,
+        allow_overwrite: bool,
+        now_utc: &str,
+    ) -> AppResult<(ToolDefinition, String, String)>;
+    fn list_tool_definitions(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<(ToolDefinition, String, String)>>;
+    fn get_tool_definition(
+        &self,
+        tool_id: &str,
+        version: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Option<(ToolDefinition, String, String)>>;
+    fn set_tool_availability(
+        &self,
+        tool_id: &str,
+        version: &str,
+        project_id: Option<&ProjectId>,
+        availability: ToolAvailability,
+        now_utc: &str,
+    ) -> AppResult<(ToolDefinition, String, String)>;
+
+    // Agent Provider / Model Profiles
+    fn upsert_provider_profile(
+        &self,
+        profile: &AgentProviderProfile,
+        allow_overwrite: bool,
+        now_utc: &str,
+    ) -> AppResult<(AgentProviderProfile, String, String)>;
+    fn list_provider_profiles(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<(AgentProviderProfile, String, String)>>;
+    fn get_provider_profile(
+        &self,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Option<(AgentProviderProfile, String, String)>>;
+    fn set_provider_availability(
+        &self,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+        availability: ProviderAvailability,
+        now_utc: &str,
+    ) -> AppResult<(AgentProviderProfile, String, String)>;
+}
+
+// ============================================================================
+// Mission 03 Storage Row Types & Graph Fault Injection Hook
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyCheckOutcome {
+    Acquired,
+    AlreadyCompleted { response_json: Option<String> },
+    InProgress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionLockInfo {
+    pub resource_key: String,
+    pub owner_id: String,
+    pub fencing_token: i64,
+    pub heartbeat_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewGraphRunRow {
+    pub run_id: GraphRunId,
+    pub project_id: ProjectId,
+    pub task_id: Option<gantry_domain::TaskId>,
+    pub graph_id: String,
+    pub graph_version: String,
+    pub definition_digest: String,
+    pub source_path: Option<String>,
+    pub compiler_version: String,
+    pub compiled_plan_hash: String,
+    pub definition_json: String,
+    pub pinned_tools_json: String,
+    pub pinned_providers_json: String,
+    pub inputs_json: String,
+    pub inputs_digest: String,
+    pub budget_json: String,
+    pub correlation_id: String,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphRunSnapshotRow {
+    pub summary: GraphRunSummary,
+    pub source_path: Option<String>,
+    pub definition_json: String,
+    pub pinned_tools_json: String,
+    pub pinned_providers_json: String,
+    pub inputs_json: String,
+    pub inputs_digest: String,
+    pub budget_json: String,
+    pub correlation_id: String,
+    pub fencing_token: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewNodeExecutionRow {
+    pub node_exec_id: NodeExecutionId,
+    pub run_id: GraphRunId,
+    pub node_id: String,
+    pub node_type: GraphNodeType,
+    pub loop_path: String,
+    pub attempt: u32,
+    pub status: NodeExecutionStatus,
+    pub input_json: Option<String>,
+    pub side_effect_class: Option<SideEffectClass>,
+    pub is_idempotent: bool,
+    pub started_at: Option<String>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewToolInvocationRow {
+    pub invocation_id: ToolInvocationId,
+    pub run_id: GraphRunId,
+    pub node_exec_id: NodeExecutionId,
+    pub tool_id: String,
+    pub tool_version: String,
+    pub side_effect_class: SideEffectClass,
+    pub is_idempotent: bool,
+    pub args_summary_redacted: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub output_digest: Option<String>,
+    pub invoked_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewRunValidationReportRow {
+    pub report_id: ValidationReportId,
+    pub project_id: ProjectId,
+    pub run_id: GraphRunId,
+    pub validator_id: String,
+    pub status: ValidationStatus,
+    pub violations_json: String,
+    pub report_digest: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCheckpointRow {
+    pub checkpoint_id: CheckpointId,
+    pub run_id: GraphRunId,
+    pub journal_seq: i64,
+    pub state_json: String,
+    pub state_digest: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewNodeApprovalRequestRow {
+    pub approval_id: ApprovalRequestId,
+    pub project_id: ProjectId,
+    pub node_exec_id: NodeExecutionId,
+    pub approval_mode: ApprovalMode,
+    pub bound_hash: String,
+    pub pre_image_hashes_json: String,
+    pub scope_summary: String,
+    pub expires_at: String,
+    pub now_utc: String,
+}
+
+/// Deterministic crash/fault injection boundaries for Graph Runtime recovery tests (§7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphFaultPoint {
+    BeforeNodeIntent,
+    AfterNodeIntentBeforeExec,
+    AfterSideEffectBeforePersist,
+    AfterResultPersistBeforeCheckpoint,
+    AfterCheckpoint,
+}
+
+pub trait GraphFaultHook: Send + Sync {
+    fn check(&self, point: GraphFaultPoint, node_id: &str) -> AppResult<()>;
+}
+
+pub struct NoopGraphFaultHook;
+
+impl GraphFaultHook for NoopGraphFaultHook {
+    fn check(&self, _point: GraphFaultPoint, _node_id: &str) -> AppResult<()> {
+        Ok(())
+    }
 }

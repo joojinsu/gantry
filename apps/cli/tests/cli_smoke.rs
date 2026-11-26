@@ -3,8 +3,9 @@ use std::process::Command;
 
 use gantry_app::{
     ApplyStatusSummary, ApprovalRequestRecord, ChangePlanDiff, ChangeRequestDetail,
-    ChangeRequestSummary, HarnessScanResult, HarnessValidationResult, PlatformInfo, ProjectRecord,
-    StorageStatus,
+    ChangeRequestSummary, GraphRunDetail, GraphValidationResult, HarnessScanResult,
+    HarnessValidationResult, PlatformInfo, ProjectRecord, ProviderProfileRecord,
+    ProviderValidationResult, StorageStatus, ToolRecord,
 };
 use tempfile::TempDir;
 
@@ -75,7 +76,7 @@ fn cli_version_platform_info_and_storage_status_work_with_temp_db() {
     assert!(status.quick_check_ok);
     assert_eq!(status.canonical_tables_present, 20);
     assert!(status.missing_tables.is_empty());
-    assert_eq!(status.applied_migrations.len(), 2);
+    assert_eq!(status.applied_migrations.len(), 3);
 }
 
 #[test]
@@ -192,4 +193,162 @@ fn cli_end_to_end_project_harness_change_approval_apply_and_rollback() {
     ]))
     .expect("parse rollback");
     assert_eq!(rb.summary.origin, gantry_domain::ChangeOrigin::Rollback);
+}
+
+#[test]
+fn cli_mission_03_graph_tool_and_provider_end_to_end_smoke() {
+    let bin = env!("CARGO_BIN_EXE_gantry");
+    let db_dir = TempDir::new().expect("db dir");
+    let proj_dir = TempDir::new().expect("proj dir");
+    let db_str = db_dir
+        .path()
+        .join("m03_cli.db")
+        .to_str()
+        .expect("utf8")
+        .to_string();
+    let proj_str = proj_dir.path().to_str().expect("utf8").to_string();
+
+    fs::create_dir_all(proj_dir.path().join(".gantry/graphs")).expect("mkdir");
+    fs::write(
+        proj_dir.path().join(".gantry/harness.toml"),
+        "schema_version = 1\nid = \"cli-m03\"\nname = \"CLI M03\"\nversion = \"1.0.0\"\nadapter_profile = \"rust-sqlite\"\n",
+    )
+    .expect("write manifest");
+
+    let graph_json = r#"{
+  "schema_version": 1,
+  "graph_id": "cli-smoke-graph",
+  "name": "CLI Smoke Graph",
+  "version": "1.0.0",
+  "description": "Echo + Validator + ApprovalGate",
+  "inputs": [{"name": "message", "value_type": "String", "required": true}],
+  "outputs": [],
+  "nodes": [
+    {
+      "node_id": "echo",
+      "display_name": "Echo",
+      "node_type": "ToolNode",
+      "config": {
+        "kind": "Tool",
+        "tool_id": "gantry.echo",
+        "tool_version": "1.0.0",
+        "input_mapping": {"message": "$.inputs.message"}
+      }
+    },
+    {
+      "node_id": "gate",
+      "display_name": "Gate",
+      "node_type": "ApprovalGateNode",
+      "config": {
+        "kind": "ApprovalGate",
+        "approval_mode": "ExplicitGate",
+        "scope_summary": "Approve CLI continuation"
+      }
+    },
+    {
+      "node_id": "validate",
+      "display_name": "Validate",
+      "node_type": "ValidatorNode",
+      "config": {
+        "kind": "Validator",
+        "validator_id": "schema_check",
+        "include_harness_files": false
+      }
+    }
+  ],
+  "edges": [
+    {"edge_id": "e1", "from_node": "echo", "from_port": "out", "to_node": "gate", "to_port": "in", "kind": {"kind": "Control"}},
+    {"edge_id": "e2", "from_node": "gate", "from_port": "out", "to_node": "validate", "to_port": "in", "kind": {"kind": "Control"}}
+  ]
+}"#;
+    fs::write(
+        proj_dir.path().join(".gantry/graphs/smoke.json"),
+        graph_json,
+    )
+    .expect("write graph");
+
+    let run_cli = |args: &[&str]| -> Vec<u8> {
+        let mut full = vec!["--db", &db_str, "--json"];
+        full.extend_from_slice(args);
+        let out = Command::new(bin).args(&full).output().expect("exec cli");
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    let proj: ProjectRecord = serde_json::from_slice(&run_cli(&[
+        "project",
+        "register",
+        &proj_str,
+        "--adapter",
+        "rust-sqlite",
+    ]))
+    .expect("register");
+
+    // Tool & Provider CLI inspection
+    let tools: Vec<ToolRecord> =
+        serde_json::from_slice(&run_cli(&["tool", "list"])).expect("tool list");
+    assert!(tools.iter().any(|t| t.tool_id == "gantry.echo"));
+
+    let providers: Vec<ProviderProfileRecord> =
+        serde_json::from_slice(&run_cli(&["provider", "list"])).expect("provider list");
+    assert!(providers.iter().any(|p| p.profile_id == "mock-default"));
+
+    let pval: ProviderValidationResult =
+        serde_json::from_slice(&run_cli(&["provider", "validate", "mock-default"]))
+            .expect("provider validate");
+    assert!(pval.valid);
+
+    // Graph validate -> run (pauses at gate) -> grant -> resume -> trace
+    let gval: GraphValidationResult = serde_json::from_slice(&run_cli(&[
+        "graph",
+        "validate",
+        proj.project_id.as_str(),
+        "--path",
+        ".gantry/graphs/smoke.json",
+    ]))
+    .expect("graph validate");
+    assert_eq!(gval.status, gantry_domain::ValidationStatus::Pass);
+
+    let paused: GraphRunDetail = serde_json::from_slice(&run_cli(&[
+        "graph",
+        "run",
+        proj.project_id.as_str(),
+        "--path",
+        ".gantry/graphs/smoke.json",
+        "--inputs",
+        r#"{"message":"hi-cli"}"#,
+    ]))
+    .expect("graph run");
+    assert_eq!(
+        paused.run.status,
+        gantry_domain::GraphRunStatus::WaitingApproval
+    );
+    let apr = &paused.approvals[0];
+
+    let _granted: ApprovalRequestRecord = serde_json::from_slice(&run_cli(&[
+        "approval",
+        "grant",
+        apr.approval_id.as_str(),
+        "--bound-hash",
+        &apr.bound_hash,
+        "--rationale",
+        "CLI approved",
+    ]))
+    .expect("grant approval");
+
+    let resumed: GraphRunDetail =
+        serde_json::from_slice(&run_cli(&["graph", "resume", paused.run.run_id.as_str()]))
+            .expect("resume run");
+    assert_eq!(resumed.run.status, gantry_domain::GraphRunStatus::Succeeded);
+
+    let trace: GraphRunDetail =
+        serde_json::from_slice(&run_cli(&["graph", "trace", paused.run.run_id.as_str()]))
+            .expect("trace");
+    assert_eq!(trace.node_executions.len(), 3);
+    assert_eq!(trace.tool_invocations.len(), 1);
 }

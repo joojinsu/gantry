@@ -4,16 +4,19 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use gantry_adapters::{LocalFilesystemAdapter, LocalPathsAdapter};
+use gantry_adapters::{
+    BuiltinToolExecutor, LocalFilesystemAdapter, LocalPathsAdapter, MockAgentProvider,
+};
 use gantry_app::{
     AppError, AppResult, ChangePlanOperationInput, CreateChangeRequestInput,
     CreateRollbackRequestInput, DenyApprovalCommand, GrantApprovalCommand, PlatformApi,
-    PlatformApp, RegisterProjectRequest, RequestContext, SetChangePlanInput,
-    UpdateProjectMetadataRequest,
+    PlatformApp, RegisterProjectRequest, RegisterToolInput, RequestContext, ResumeGraphRunInput,
+    SetChangePlanInput, SetToolAvailabilityInput, StartGraphRunInput, ToolAvailability,
+    UpdateProjectMetadataRequest, ValidateGraphInput,
 };
 use gantry_domain::{
     ApprovalMode, ApprovalRequestId, ChangeOperationKind, ChangeOrigin, ChangeRequestId,
-    HarnessSnapshotId, PlanOrigin, ProjectId,
+    GraphRunId, HarnessSnapshotId, PlanOrigin, ProjectId,
 };
 use gantry_storage::{DatabaseConfig, SqliteStorage};
 
@@ -21,7 +24,7 @@ use gantry_storage::{DatabaseConfig, SqliteStorage};
 #[command(
     name = "gantry",
     version,
-    about = "Gantry Engineering Platform CLI (Project Registry, Harness Core & Change Governance)"
+    about = "Gantry Engineering Platform CLI (Project Registry, Harness Core, Change Governance, Graph Runtime, Tool Registry & Provider Contracts)"
 )]
 struct Cli {
     /// Optional path to the SQLite runtime database (defaults to platform local DB path).
@@ -67,6 +70,21 @@ enum TopCommand {
     Approval {
         #[command(subcommand)]
         action: ApprovalSubcommand,
+    },
+    /// Inspect, statically compile, run, cancel, resume, and recover Graphs (ADR-0006).
+    Graph {
+        #[command(subcommand)]
+        action: GraphSubcommand,
+    },
+    /// Inspect, validate, enable, and disable registered Tools.
+    Tool {
+        #[command(subcommand)]
+        action: ToolSubcommand,
+    },
+    /// Inspect and validate Agent Provider / Model Profiles (never exposes secrets).
+    Provider {
+        #[command(subcommand)]
+        action: ProviderSubcommand,
     },
 }
 
@@ -244,11 +262,148 @@ enum ApprovalSubcommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum GraphSubcommand {
+    /// List `.gantry/graphs/*.json` definitions discovered in a project.
+    List { project_id: String },
+    /// Inspect and statically compile a single graph definition.
+    Show {
+        project_id: String,
+        relative_path: String,
+    },
+    /// Statically validate a graph definition without executing any node.
+    Validate {
+        project_id: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long, default_value_t = true)]
+        enforce_catalog: bool,
+    },
+    /// Start a durable graph run pinned to an immutable definition snapshot.
+    Run {
+        project_id: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List graph runs (optionally filtered by project).
+    Runs {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Show detailed status, nodes, approvals, checkpoints, and usage for a run.
+    Status { run_id: String },
+    /// Show full execution trace (nodes, tool invocations, journal, checkpoints) for a run.
+    Trace { run_id: String },
+    /// Cooperatively cancel a graph run while preserving journal evidence.
+    Cancel { run_id: String },
+    /// Resume a graph run paused at WaitingApproval or NeedsIntervention.
+    Resume {
+        run_id: String,
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+        #[arg(long)]
+        resolution: Option<String>,
+    },
+    /// Inspect stale or intervention-flagged graph runs.
+    Recovery {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Execute idempotent crash recovery for a graph run.
+    Recover {
+        run_id: String,
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolSubcommand {
+    /// List registered tools (global + optional project scope).
+    List {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Inspect a specific tool definition by ID and version.
+    Show {
+        tool_id: String,
+        #[arg(long, default_value = "1.0.0")]
+        version: String,
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Validate a Tool definition JSON file without registering it.
+    Validate { file: PathBuf },
+    /// Enable a tool (permission-gated; requires rationale).
+    Enable {
+        tool_id: String,
+        #[arg(long, default_value = "1.0.0")]
+        version: String,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        rationale: String,
+    },
+    /// Disable a tool (permission-gated; requires rationale).
+    Disable {
+        tool_id: String,
+        #[arg(long, default_value = "1.0.0")]
+        version: String,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        rationale: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProviderSubcommand {
+    /// List Agent Provider / Model Profiles (secrets masked; never exposed).
+    List {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Inspect a single Agent Provider / Model Profile.
+    Show {
+        profile_id: String,
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Validate an Agent Provider / Model Profile configuration without resolving secrets.
+    Validate {
+        profile_id: String,
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+}
+
 fn compose_app(db_override: Option<PathBuf>) -> AppResult<PlatformApp> {
     let db_path = LocalPathsAdapter::resolve_database_path(db_override)?;
     let storage = SqliteStorage::open_and_migrate(DatabaseConfig::for_path(db_path))?;
     let fs_adapter = LocalFilesystemAdapter::new();
-    Ok(PlatformApp::new(Arc::new(storage), Arc::new(fs_adapter)))
+    let tool_exec = BuiltinToolExecutor::new();
+    let provider = MockAgentProvider::new();
+    let app = PlatformApp::with_runtime(
+        Arc::new(storage),
+        Arc::new(fs_adapter),
+        Arc::new(tool_exec),
+        Arc::new(provider),
+    );
+    app.seed_builtin_catalog(
+        &BuiltinToolExecutor::builtin_tool_definitions(),
+        &MockAgentProvider::default_provider_profiles(),
+    )?;
+    Ok(app)
 }
 
 fn to_json<T: serde::Serialize>(val: &T) -> String {
@@ -896,6 +1051,490 @@ fn run(cli: Cli) -> AppResult<String> {
                     Ok(format!(
                         "Denied Approval {} (status={:?})",
                         apr.approval_id, apr.status
+                    ))
+                }
+            }
+        },
+        TopCommand::Graph { action } => match action {
+            GraphSubcommand::List { project_id } => {
+                let pid = ProjectId::parse(project_id)?;
+                let graphs = app.list_graph_definitions(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&graphs))
+                } else if graphs.is_empty() {
+                    Ok("No graph definitions found under .gantry/graphs/.".to_string())
+                } else {
+                    Ok(graphs
+                        .iter()
+                        .map(|g| {
+                            format!(
+                                "{} | {}@{} | {:?} | nodes={} edges={} diags={}",
+                                g.relative_path,
+                                g.graph_id.as_deref().unwrap_or("<invalid>"),
+                                g.version.as_deref().unwrap_or("?"),
+                                g.status,
+                                g.node_count,
+                                g.edge_count,
+                                g.diagnostics_count
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            GraphSubcommand::Show {
+                project_id,
+                relative_path,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let detail = app.get_graph_definition(&ctx, &pid, &relative_path)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    let digest = detail
+                        .plan
+                        .as_ref()
+                        .map(|p| p.definition_digest.as_str())
+                        .unwrap_or("<not compiled>");
+                    Ok(format!(
+                        "Path: {}\nStatus: {:?}\nDigest: {}\nDiagnostics: {}",
+                        detail.relative_path,
+                        detail.status,
+                        digest,
+                        detail.diagnostics.len()
+                    ))
+                }
+            }
+            GraphSubcommand::Validate {
+                project_id,
+                path,
+                file,
+                enforce_catalog,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let raw_json = match file {
+                    Some(p) => Some(fs::read_to_string(&p).map_err(|e| AppError::Filesystem {
+                        operation: "read_graph_file".to_string(),
+                        message: format!("failed to read '{}': {e}", p.display()),
+                    })?),
+                    None => None,
+                };
+                let res = app.validate_graph_definition(
+                    &ctx,
+                    ValidateGraphInput {
+                        project_id: pid,
+                        relative_path: path,
+                        raw_json,
+                        enforce_catalog,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&res))
+                } else {
+                    let mut out = format!(
+                        "Validation Status: {:?}\nDiagnostics: {}",
+                        res.status,
+                        res.diagnostics.len()
+                    );
+                    if let Some(plan) = &res.plan {
+                        out.push_str(&format!(
+                            "\nGraph: {}@{}\nDigest: {}\nPlan Hash: {}\nOrder: {}",
+                            plan.graph_id,
+                            plan.graph_version,
+                            plan.definition_digest,
+                            plan.compiled_plan_hash,
+                            plan.topological_order.join(" -> ")
+                        ));
+                    }
+                    for d in &res.diagnostics {
+                        out.push_str(&format!(
+                            "\n  - [{:?}] {}: {}",
+                            d.severity, d.code, d.message
+                        ));
+                    }
+                    Ok(out)
+                }
+            }
+            GraphSubcommand::Run {
+                project_id,
+                path,
+                file,
+                inputs,
+                permissions,
+                idempotency_key,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let raw_json = match file {
+                    Some(p) => Some(fs::read_to_string(&p).map_err(|e| AppError::Filesystem {
+                        operation: "read_graph_file".to_string(),
+                        message: format!("failed to read '{}': {e}", p.display()),
+                    })?),
+                    None => None,
+                };
+                let inputs_val: serde_json::Value =
+                    serde_json::from_str(&inputs).map_err(|e| AppError::ValidationFailed {
+                        message: format!("invalid --inputs JSON: {e}"),
+                        diagnostics: vec![],
+                    })?;
+                let mut run_ctx = ctx.clone();
+                run_ctx.idempotency_key = idempotency_key;
+                let detail = app.start_graph_run(
+                    &run_ctx,
+                    StartGraphRunInput {
+                        project_id: pid,
+                        task_id: None,
+                        relative_path: path,
+                        raw_json,
+                        inputs: inputs_val,
+                        granted_permissions: permissions,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Run: {}\nGraph: {}@{}\nStatus: {:?}\nDigest: {}\nSteps: {} | Tokens: {}\nNodes Executed: {}",
+                        detail.run.run_id,
+                        detail.run.graph_id,
+                        detail.run.graph_version,
+                        detail.run.status,
+                        detail.run.definition_digest,
+                        detail.run.usage.total_steps,
+                        detail.run.usage.total_tokens,
+                        detail.node_executions.len()
+                    ))
+                }
+            }
+            GraphSubcommand::Runs { project_id } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let runs = app.list_graph_runs(&ctx, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&runs))
+                } else if runs.is_empty() {
+                    Ok("No graph runs recorded.".to_string())
+                } else {
+                    Ok(runs
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{} | {}@{} | {:?} | steps={} tokens={}",
+                                r.run_id,
+                                r.graph_id,
+                                r.graph_version,
+                                r.status,
+                                r.usage.total_steps,
+                                r.usage.total_tokens
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            GraphSubcommand::Status { run_id } => {
+                let rid = GraphRunId::parse(run_id)?;
+                let detail = app.get_graph_run(&ctx, &rid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Run: {}\nStatus: {:?}\nGraph: {}@{}\nDigest: {}\nSteps: {} | Tokens: {} | Checkpoints: {} | Approvals: {}",
+                        detail.run.run_id,
+                        detail.run.status,
+                        detail.run.graph_id,
+                        detail.run.graph_version,
+                        detail.run.definition_digest,
+                        detail.run.usage.total_steps,
+                        detail.run.usage.total_tokens,
+                        detail.checkpoints.len(),
+                        detail.approvals.len()
+                    ))
+                }
+            }
+            GraphSubcommand::Trace { run_id } => {
+                let rid = GraphRunId::parse(run_id)?;
+                let detail = app.get_graph_run(&ctx, &rid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    let mut out = format!(
+                        "Trace for {} ({:?}):\nNodes ({}):",
+                        detail.run.run_id,
+                        detail.run.status,
+                        detail.node_executions.len()
+                    );
+                    for n in &detail.node_executions {
+                        out.push_str(&format!(
+                            "\n  - {} [{}] loop='{}' attempt={} -> {:?}",
+                            n.node_id, n.node_type, n.loop_path, n.attempt, n.status
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "\nTool Invocations ({}):",
+                        detail.tool_invocations.len()
+                    ));
+                    for t in &detail.tool_invocations {
+                        out.push_str(&format!(
+                            "\n  - {}@{} ({:?}, idempotent={}) exit={:?}",
+                            t.tool_id,
+                            t.tool_version,
+                            t.side_effect_class,
+                            t.is_idempotent,
+                            t.exit_code
+                        ));
+                    }
+                    out.push_str(&format!("\nJournal Entries: {}", detail.journal.len()));
+                    Ok(out)
+                }
+            }
+            GraphSubcommand::Cancel { run_id } => {
+                let rid = GraphRunId::parse(run_id)?;
+                let detail = app.cancel_graph_run(&ctx, &rid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Cancelled Run {} (status={:?})",
+                        detail.run.run_id, detail.run.status
+                    ))
+                }
+            }
+            GraphSubcommand::Resume {
+                run_id,
+                permissions,
+                resolution,
+            } => {
+                let rid = GraphRunId::parse(run_id)?;
+                let detail = app.resume_graph_run(
+                    &ctx,
+                    ResumeGraphRunInput {
+                        run_id: rid,
+                        granted_permissions: permissions,
+                        intervention_resolution: resolution,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Resumed Run {} (status={:?})",
+                        detail.run.run_id, detail.run.status
+                    ))
+                }
+            }
+            GraphSubcommand::Recovery { project_id } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let rec = app.inspect_graph_recovery(&ctx, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else if rec.candidates.is_empty() {
+                    Ok("No graph runs require recovery.".to_string())
+                } else {
+                    Ok(rec
+                        .candidates
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{} | {:?} | {} | {}",
+                                c.run_id, c.status, c.classification, c.reason
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            GraphSubcommand::Recover {
+                run_id,
+                permissions,
+            } => {
+                let rid = GraphRunId::parse(run_id)?;
+                let detail = app.recover_graph_run(&ctx, &rid, permissions)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Recovered Run {} (status={:?})",
+                        detail.run.run_id, detail.run.status
+                    ))
+                }
+            }
+        },
+        TopCommand::Tool { action } => match action {
+            ToolSubcommand::List { project_id } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let tools = app.list_tools(&ctx, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&tools))
+                } else {
+                    Ok(tools
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "{}@{} | {:?} | {:?} | idempotent={} | perms=[{}]",
+                                t.tool_id,
+                                t.version,
+                                t.availability,
+                                t.side_effect_class,
+                                t.is_idempotent,
+                                t.required_permissions.join(",")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            ToolSubcommand::Show {
+                tool_id,
+                version,
+                project_id,
+            } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let tool = app.get_tool(&ctx, &tool_id, &version, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&tool))
+                } else {
+                    Ok(format!(
+                        "Tool: {}@{}\nName: {}\nAvailability: {:?}\nSide Effect: {:?}\nIdempotent: {}\nPermissions: [{}]\nTimeout: {}ms",
+                        tool.tool_id,
+                        tool.version,
+                        tool.display_name,
+                        tool.availability,
+                        tool.side_effect_class,
+                        tool.is_idempotent,
+                        tool.required_permissions.join(", "),
+                        tool.timeout_ms
+                    ))
+                }
+            }
+            ToolSubcommand::Validate { file } => {
+                let raw = fs::read_to_string(&file).map_err(|e| AppError::Filesystem {
+                    operation: "read_tool_definition".to_string(),
+                    message: format!("failed to read '{}': {e}", file.display()),
+                })?;
+                let input: RegisterToolInput =
+                    serde_json::from_str(&raw).map_err(|e| AppError::ValidationFailed {
+                        message: format!("invalid tool definition JSON: {e}"),
+                        diagnostics: vec![],
+                    })?;
+                let res = app.validate_tool_definition(&ctx, input)?;
+                if cli.json {
+                    Ok(to_json(&res))
+                } else {
+                    Ok(format!(
+                        "Tool Valid: {} (diagnostics={})",
+                        res.valid,
+                        res.diagnostics.len()
+                    ))
+                }
+            }
+            ToolSubcommand::Enable {
+                tool_id,
+                version,
+                project_id,
+                rationale,
+            } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let tool = app.set_tool_availability(
+                    &ctx,
+                    SetToolAvailabilityInput {
+                        tool_id,
+                        version,
+                        project_id: pid,
+                        availability: ToolAvailability::Enabled,
+                        rationale,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&tool))
+                } else {
+                    Ok(format!("Enabled tool {}@{}", tool.tool_id, tool.version))
+                }
+            }
+            ToolSubcommand::Disable {
+                tool_id,
+                version,
+                project_id,
+                rationale,
+            } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let tool = app.set_tool_availability(
+                    &ctx,
+                    SetToolAvailabilityInput {
+                        tool_id,
+                        version,
+                        project_id: pid,
+                        availability: ToolAvailability::Disabled,
+                        rationale,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&tool))
+                } else {
+                    Ok(format!("Disabled tool {}@{}", tool.tool_id, tool.version))
+                }
+            }
+        },
+        TopCommand::Provider { action } => match action {
+            ProviderSubcommand::List { project_id } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let list = app.list_provider_profiles(&ctx, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} | {:?} | model={} | {:?} | secret={}",
+                                p.profile_id,
+                                p.provider_kind,
+                                p.model_id,
+                                p.availability,
+                                p.secret_ref_masked.as_deref().unwrap_or("none")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            ProviderSubcommand::Show {
+                profile_id,
+                project_id,
+            } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let p = app.get_provider_profile(&ctx, &profile_id, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&p))
+                } else {
+                    Ok(format!(
+                        "Profile: {}\nProvider: {} ({:?} v{})\nModel: {}\nAvailability: {:?}\nSecret Ref: {}\nMax Context/Output: {}/{}\nTools: {} | Structured: {}",
+                        p.profile_id,
+                        p.provider_id,
+                        p.provider_kind,
+                        p.provider_version,
+                        p.model_id,
+                        p.availability,
+                        p.secret_ref_masked.as_deref().unwrap_or("none"),
+                        p.capabilities.max_context_tokens,
+                        p.capabilities.max_output_tokens,
+                        p.capabilities.supports_tool_calling,
+                        p.capabilities.supports_structured_output
+                    ))
+                }
+            }
+            ProviderSubcommand::Validate {
+                profile_id,
+                project_id,
+            } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let res = app.validate_provider_profile(&ctx, &profile_id, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&res))
+                } else {
+                    Ok(format!(
+                        "Provider Profile '{}' Valid: {} (diagnostics={})",
+                        res.profile_id,
+                        res.valid,
+                        res.diagnostics.len()
                     ))
                 }
             }

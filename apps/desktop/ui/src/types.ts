@@ -321,3 +321,307 @@ export interface AuditEventRecord {
   details_digest: string;
   created_at: string;
 }
+
+// ============================================================================
+// Mission 03: Graph Studio, Runtime, Tool Registry, Provider Profiles & Events
+// ============================================================================
+
+export type GraphNodeType =
+  | 'AgentNode'
+  | 'ToolNode'
+  | 'ValidatorNode'
+  | 'ApprovalGateNode'
+  | 'DecisionNode'
+  | 'ParallelJoinNode'
+  | 'BoundedLoopNode';
+
+export type GraphRunStatus =
+  | 'Created'
+  | 'Queued'
+  | 'Running'
+  | 'WaitingApproval'
+  | 'Cancelling'
+  | 'Interrupted'
+  | 'Recovering'
+  | 'NeedsIntervention'
+  | 'Succeeded'
+  | 'Failed'
+  | 'Cancelled';
+
+export type NodeExecutionStatus =
+  | 'Queued'
+  | 'Running'
+  | 'WaitingApproval'
+  | 'Succeeded'
+  | 'Failed'
+  | 'Cancelled'
+  | 'Skipped';
+
+export type SideEffectClass = 'ReadOnly' | 'WorkspaceWrite' | 'ProcessExec' | 'ExternalNetwork';
+export type ToolAvailability = 'Enabled' | 'Disabled' | 'Deprecated';
+export type ProviderAvailability = 'Enabled' | 'Disabled';
+export type ProviderKind =
+  | 'Mock'
+  | 'OpenAiCompatible'
+  | 'AnthropicCompatible'
+  | 'GeminiCompatible'
+  | 'LocalOllama';
+
+export interface GraphBudget {
+  max_tokens: number;
+  max_steps: number;
+  max_elapsed_ms: number;
+  max_parallelism: number;
+  max_total_loop_iterations: number;
+}
+
+export interface GraphRunUsage {
+  total_tokens: number;
+  total_steps: number;
+  elapsed_ms: number;
+  total_loop_iterations: number;
+  peak_parallelism: number;
+}
+
+export interface GraphNodeSpec {
+  node_id: string;
+  display_name: string;
+  node_type: GraphNodeType;
+  config: Record<string, unknown>;
+}
+
+export interface GraphEdgeSpec {
+  edge_id: string;
+  from_node: string;
+  from_port: string;
+  to_node: string;
+  to_port: string;
+  kind: { kind: string; branch?: string };
+}
+
+export interface GraphDefinition {
+  schema_version: number;
+  graph_id: string;
+  name: string;
+  version: string;
+  description: string;
+  budget: GraphBudget;
+  nodes: GraphNodeSpec[];
+  edges: GraphEdgeSpec[];
+}
+
+export interface CompiledGraphPlan {
+  graph_id: string;
+  graph_version: string;
+  schema_version: number;
+  compiler_version: string;
+  canonical_json: string;
+  definition_digest: string;
+  compiled_plan_hash: string;
+  topological_order: string[];
+  entry_nodes: string[];
+  terminal_nodes: string[];
+  pinned_tool_refs: string[];
+  pinned_provider_refs: string[];
+  total_node_count: number;
+  total_edge_count: number;
+  max_nesting_depth: number;
+}
+
+export interface GraphDefinitionSummary {
+  project_id: string;
+  relative_path: string;
+  graph_id: string | null;
+  name: string | null;
+  version: string | null;
+  definition_digest: string | null;
+  status: ValidationStatus;
+  node_count: number;
+  edge_count: number;
+  diagnostics_count: number;
+}
+
+export interface GraphDefinitionDetail {
+  project_id: string;
+  relative_path: string;
+  raw_json: string;
+  status: ValidationStatus;
+  diagnostics: HarnessDiagnostic[];
+  definition: GraphDefinition | null;
+  plan: CompiledGraphPlan | null;
+}
+
+export interface GraphValidationResult {
+  project_id: string;
+  source_path: string | null;
+  status: ValidationStatus;
+  diagnostics: HarnessDiagnostic[];
+  plan: CompiledGraphPlan | null;
+}
+
+export interface GraphRunSummary {
+  run_id: string;
+  project_id: string;
+  task_id: string | null;
+  graph_id: string;
+  graph_version: string;
+  definition_digest: string;
+  compiled_plan_hash: string;
+  compiler_version: string;
+  status: GraphRunStatus;
+  current_seq: number;
+  error_code: string | null;
+  error_message: string | null;
+  intervention_reason: string | null;
+  usage: GraphRunUsage;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GraphNodeExecutionRecord {
+  node_exec_id: string;
+  run_id: string;
+  node_id: string;
+  node_type: GraphNodeType;
+  loop_path: string;
+  attempt: number;
+  status: NodeExecutionStatus;
+  output_digest: string | null;
+  duration_ms: number | null;
+  error_code: string | null;
+  error_message: string | null;
+  side_effect_class: SideEffectClass | null;
+  is_idempotent: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface ToolInvocationRecord {
+  invocation_id: string;
+  run_id: string;
+  node_exec_id: string;
+  tool_id: string;
+  tool_version: string;
+  side_effect_class: SideEffectClass;
+  is_idempotent: boolean;
+  args_summary_redacted: string;
+  exit_code: number | null;
+  duration_ms: number | null;
+  output_digest: string | null;
+  invoked_at: string;
+}
+
+export interface CheckpointRecord {
+  checkpoint_id: string;
+  run_id: string;
+  journal_seq: number;
+  state_json: string;
+  state_digest: string;
+  created_at: string;
+}
+
+export interface GraphRunDetail {
+  run: GraphRunSummary;
+  source_path: string | null;
+  pinned_tools: string[];
+  pinned_providers: string[];
+  inputs: Record<string, unknown>;
+  inputs_digest: string;
+  budget: GraphBudget;
+  definition: GraphDefinition;
+  node_executions: GraphNodeExecutionRecord[];
+  tool_invocations: ToolInvocationRecord[];
+  checkpoints: CheckpointRecord[];
+  approvals: ApprovalRequestRecord[];
+  journal: JournalEntryRecord[];
+}
+
+export interface GraphRecoveryCandidate {
+  run_id: string;
+  project_id: string;
+  graph_id: string;
+  status: GraphRunStatus;
+  classification: string;
+  reason: string;
+  last_journal_seq: number;
+}
+
+export interface GraphRecoveryInspection {
+  candidates: GraphRecoveryCandidate[];
+}
+
+export interface SimpleSchema {
+  root_type: string;
+  required_fields: string[];
+  properties: Record<string, string>;
+  max_bytes: number | null;
+}
+
+export interface ToolRecord {
+  tool_id: string;
+  version: string;
+  project_id: string | null;
+  display_name: string;
+  description: string;
+  input_schema: SimpleSchema;
+  output_schema: SimpleSchema;
+  capabilities: string[];
+  required_permissions: string[];
+  side_effect_class: SideEffectClass;
+  is_idempotent: boolean;
+  timeout_ms: number;
+  max_output_bytes: number;
+  availability: ToolAvailability;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderCapabilities {
+  supports_streaming: boolean;
+  supports_structured_output: boolean;
+  supports_tool_calling: boolean;
+  supports_multimodal: boolean;
+  max_context_tokens: number;
+  max_output_tokens: number;
+  rate_limit_rpm: number | null;
+}
+
+export interface ProviderProfileRecord {
+  profile_id: string;
+  project_id: string | null;
+  provider_id: string;
+  provider_kind: ProviderKind;
+  provider_version: string;
+  model_id: string;
+  display_name: string;
+  has_secret_ref: boolean;
+  secret_ref_masked: string | null;
+  capabilities: ProviderCapabilities;
+  availability: ProviderAvailability;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderValidationResult {
+  profile_id: string;
+  valid: boolean;
+  diagnostics: HarnessDiagnostic[];
+}
+
+export interface EventEnvelope {
+  event_seq: number;
+  project_id: string | null;
+  category: string;
+  event_type: string;
+  correlation_id: string;
+  entity_ref: string;
+  payload_json: string;
+  emitted_at: string;
+}
+
+export interface EventPollResult {
+  after_seq: number;
+  latest_seq: number;
+  events: EventEnvelope[];
+  resync_required: boolean;
+}

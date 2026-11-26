@@ -168,3 +168,39 @@ impl ItemApplyState {
         }
     }
 }
+
+/// Tool & node side-effect classification matching `0001_initial_schema.sql` CHECK constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SideEffectClass {
+    ReadOnly,
+    WorkspaceWrite,
+    ProcessExec,
+    ExternalNetwork,
+}
+
+impl SideEffectClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "ReadOnly",
+            Self::WorkspaceWrite => "WorkspaceWrite",
+            Self::ProcessExec => "ProcessExec",
+            Self::ExternalNetwork => "ExternalNetwork",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "ReadOnly" => Some(Self::ReadOnly),
+            "WorkspaceWrite" => Some(Self::WorkspaceWrite),
+            "ProcessExec" => Some(Self::ProcessExec),
+            "ExternalNetwork" => Some(Self::ExternalNetwork),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SideEffectClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

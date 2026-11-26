@@ -1,17 +1,25 @@
 use chrono::Duration;
 use gantry_app::{
     AppError, AppResult, ApprovalDecisionRecord, ApprovalRequestRecord, AuditEventRecord,
-    ChangeItemRecord, ChangeRequestSummary, CommitScanPayload, HarnessArtifactSummary,
-    HarnessSnapshotSummary, HarnessValidationResult, JournalEntryRecord, NewApprovalRequestRow,
-    NewAuditEventRow, NewChangeRequestRow, NewChangeValidationRow, NewEventStreamRow,
-    NewProjectRow, ProjectRecord, ReplacePlanPayload, StoragePort, StorageStatus,
+    ChangeItemRecord, ChangeRequestSummary, CheckpointRecord, CommitScanPayload, EventEnvelope,
+    ExecutionLockInfo, GraphNodeExecutionRecord, GraphRunSnapshotRow, GraphRunSummary,
+    HarnessArtifactSummary, HarnessSnapshotSummary, HarnessValidationResult,
+    IdempotencyCheckOutcome, JournalEntryRecord, NewApprovalRequestRow, NewAuditEventRow,
+    NewChangeRequestRow, NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow,
+    NewGraphRunRow, NewNodeApprovalRequestRow, NewNodeExecutionRow, NewProjectRow,
+    NewRunValidationReportRow, NewToolInvocationRow, ProjectRecord, ReplacePlanPayload,
+    StoragePort, StorageStatus, ToolInvocationRecord,
 };
 use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
     ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId, ChangeRequestStatus,
-    CorrelationId, ExpectedFileState, HarnessArtifactId, HarnessDiagnostic, HarnessSnapshotId,
-    ItemApplyState, PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel, ScanId, UtcTimestamp,
+    CorrelationId, ExpectedFileState, GraphRunId, GraphRunStatus, HarnessArtifactId,
+    HarnessDiagnostic, HarnessSnapshotId, ItemApplyState, NodeExecutionId, NodeExecutionStatus,
+    PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel, ScanId, UtcTimestamp,
     ValidationReportId, ValidationStatus,
+};
+use gantry_graph::{
+    AgentProviderProfile, GraphRunUsage, ProviderAvailability, ToolAvailability, ToolDefinition,
 };
 use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 
@@ -789,8 +797,8 @@ impl StoragePort for SqliteStorage {
         let conn = self.open_connection()?;
         let mut stmt = conn
             .prepare(
-                "SELECT approval_id, project_id, change_id, approval_mode, bound_hash,
-                        pre_image_hashes_json, scope_summary, status, expires_at,
+                "SELECT approval_id, project_id, change_id, run_id, node_exec_id, approval_mode,
+                        bound_hash, pre_image_hashes_json, scope_summary, status, expires_at,
                         created_at, updated_at
                  FROM approval_requests
                  WHERE change_id = ?1
@@ -816,8 +824,8 @@ impl StoragePort for SqliteStorage {
         let conn = self.open_connection()?;
         let mut rec = conn
             .query_row(
-                "SELECT approval_id, project_id, change_id, approval_mode, bound_hash,
-                        pre_image_hashes_json, scope_summary, status, expires_at,
+                "SELECT approval_id, project_id, change_id, run_id, node_exec_id, approval_mode,
+                        bound_hash, pre_image_hashes_json, scope_summary, status, expires_at,
                         created_at, updated_at
                  FROM approval_requests
                  WHERE approval_id = ?1",
@@ -1272,6 +1280,262 @@ impl StoragePort for SqliteStorage {
             Ok(tx.last_insert_rowid())
         })
     }
+
+    fn poll_event_stream(
+        &self,
+        project_id: Option<&ProjectId>,
+        after_seq: i64,
+        limit: usize,
+    ) -> AppResult<(Vec<EventEnvelope>, i64)> {
+        self.poll_event_stream_impl(project_id, after_seq, limit)
+    }
+
+    fn check_or_begin_idempotency(
+        &self,
+        idempotency_key: &str,
+        command_name: &str,
+        request_hash: &str,
+        now_utc: &str,
+        expires_at: &str,
+    ) -> AppResult<IdempotencyCheckOutcome> {
+        self.check_or_begin_idempotency_impl(
+            idempotency_key,
+            command_name,
+            request_hash,
+            now_utc,
+            expires_at,
+        )
+    }
+
+    fn complete_idempotency(
+        &self,
+        idempotency_key: &str,
+        status: &str,
+        response_json: Option<&str>,
+    ) -> AppResult<()> {
+        self.complete_idempotency_impl(idempotency_key, status, response_json)
+    }
+
+    fn verify_execution_lock_fencing(
+        &self,
+        resource_key: &str,
+        owner_id: &str,
+        expected_fencing_token: i64,
+    ) -> AppResult<()> {
+        self.verify_execution_lock_fencing_impl(resource_key, owner_id, expected_fencing_token)
+    }
+
+    fn get_execution_lock_info(&self, resource_key: &str) -> AppResult<Option<ExecutionLockInfo>> {
+        self.get_execution_lock_info_impl(resource_key)
+    }
+
+    fn insert_graph_run(&self, row: &NewGraphRunRow) -> AppResult<GraphRunSummary> {
+        self.insert_graph_run_impl(row)
+    }
+
+    fn get_graph_run_snapshot(
+        &self,
+        run_id: &GraphRunId,
+    ) -> AppResult<Option<GraphRunSnapshotRow>> {
+        self.get_graph_run_snapshot_impl(run_id)
+    }
+
+    fn list_graph_runs(&self, project_id: Option<&ProjectId>) -> AppResult<Vec<GraphRunSummary>> {
+        self.list_graph_runs_impl(project_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_graph_run_state(
+        &self,
+        run_id: &GraphRunId,
+        status: GraphRunStatus,
+        current_seq: i64,
+        usage: &GraphRunUsage,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        intervention_reason: Option<&str>,
+        fencing_token: Option<i64>,
+        now_utc: &str,
+    ) -> AppResult<()> {
+        self.update_graph_run_state_impl(
+            run_id,
+            status,
+            current_seq,
+            usage,
+            error_code,
+            error_message,
+            intervention_reason,
+            fencing_token,
+            now_utc,
+        )
+    }
+
+    fn insert_node_execution(
+        &self,
+        row: &NewNodeExecutionRow,
+    ) -> AppResult<GraphNodeExecutionRecord> {
+        self.insert_node_execution_impl(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_node_execution(
+        &self,
+        node_exec_id: &NodeExecutionId,
+        status: NodeExecutionStatus,
+        output_digest: Option<&str>,
+        output_json: Option<&str>,
+        duration_ms: Option<u64>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        provider_usage_json: Option<&str>,
+        finished_at: Option<&str>,
+        now_utc: &str,
+    ) -> AppResult<()> {
+        self.update_node_execution_impl(
+            node_exec_id,
+            status,
+            output_digest,
+            output_json,
+            duration_ms,
+            error_code,
+            error_message,
+            provider_usage_json,
+            finished_at,
+            now_utc,
+        )
+    }
+
+    fn list_node_executions(
+        &self,
+        run_id: &GraphRunId,
+    ) -> AppResult<Vec<GraphNodeExecutionRecord>> {
+        self.list_node_executions_impl(run_id)
+    }
+
+    fn insert_tool_invocation(
+        &self,
+        row: &NewToolInvocationRow,
+    ) -> AppResult<ToolInvocationRecord> {
+        self.insert_tool_invocation_impl(row)
+    }
+
+    fn list_tool_invocations(&self, run_id: &GraphRunId) -> AppResult<Vec<ToolInvocationRecord>> {
+        self.list_tool_invocations_impl(run_id)
+    }
+
+    fn insert_run_validation_report(&self, row: &NewRunValidationReportRow) -> AppResult<()> {
+        self.insert_run_validation_report_impl(row)
+    }
+
+    fn insert_checkpoint(&self, row: &NewCheckpointRow) -> AppResult<CheckpointRecord> {
+        self.insert_checkpoint_impl(row)
+    }
+
+    fn list_checkpoints(&self, run_id: &GraphRunId) -> AppResult<Vec<CheckpointRecord>> {
+        self.list_checkpoints_impl(run_id)
+    }
+
+    fn append_graph_journal(
+        &self,
+        run_id: &GraphRunId,
+        entry_type: &str,
+        payload_json: &str,
+        recorded_at: &str,
+    ) -> AppResult<JournalEntryRecord> {
+        self.append_graph_journal_impl(run_id, entry_type, payload_json, recorded_at)
+    }
+
+    fn list_graph_journal(&self, run_id: &GraphRunId) -> AppResult<Vec<JournalEntryRecord>> {
+        self.list_graph_journal_impl(run_id)
+    }
+
+    fn create_node_approval_request(
+        &self,
+        row: &NewNodeApprovalRequestRow,
+    ) -> AppResult<ApprovalRequestRecord> {
+        self.create_node_approval_request_impl(row)
+    }
+
+    fn list_approvals_for_run(&self, run_id: &GraphRunId) -> AppResult<Vec<ApprovalRequestRecord>> {
+        self.list_approvals_for_run_impl(run_id)
+    }
+
+    fn list_recovery_graph_runs(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<GraphRunSummary>> {
+        self.list_recovery_graph_runs_impl(project_id)
+    }
+
+    fn upsert_tool_definition(
+        &self,
+        tool: &ToolDefinition,
+        allow_overwrite: bool,
+        now_utc: &str,
+    ) -> AppResult<(ToolDefinition, String, String)> {
+        self.upsert_tool_definition_impl(tool, allow_overwrite, now_utc)
+    }
+
+    fn list_tool_definitions(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<(ToolDefinition, String, String)>> {
+        self.list_tool_definitions_impl(project_id)
+    }
+
+    fn get_tool_definition(
+        &self,
+        tool_id: &str,
+        version: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Option<(ToolDefinition, String, String)>> {
+        self.get_tool_definition_impl(tool_id, version, project_id)
+    }
+
+    fn set_tool_availability(
+        &self,
+        tool_id: &str,
+        version: &str,
+        project_id: Option<&ProjectId>,
+        availability: ToolAvailability,
+        now_utc: &str,
+    ) -> AppResult<(ToolDefinition, String, String)> {
+        self.set_tool_availability_impl(tool_id, version, project_id, availability, now_utc)
+    }
+
+    fn upsert_provider_profile(
+        &self,
+        profile: &AgentProviderProfile,
+        allow_overwrite: bool,
+        now_utc: &str,
+    ) -> AppResult<(AgentProviderProfile, String, String)> {
+        self.upsert_provider_profile_impl(profile, allow_overwrite, now_utc)
+    }
+
+    fn list_provider_profiles(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<(AgentProviderProfile, String, String)>> {
+        self.list_provider_profiles_impl(project_id)
+    }
+
+    fn get_provider_profile(
+        &self,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Option<(AgentProviderProfile, String, String)>> {
+        self.get_provider_profile_impl(profile_id, project_id)
+    }
+
+    fn set_provider_availability(
+        &self,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+        availability: ProviderAvailability,
+        now_utc: &str,
+    ) -> AppResult<(AgentProviderProfile, String, String)> {
+        self.set_provider_availability_impl(profile_id, project_id, availability, now_utc)
+    }
 }
 
 const PROJECT_SELECT_SQL: &str = "
@@ -1481,14 +1745,20 @@ fn map_approval_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRequestRecord> {
         change_id: row
             .get::<_, Option<String>>(2)?
             .and_then(|s| ChangeRequestId::parse(s).ok()),
-        approval_mode: parse_approval_mode(&row.get::<_, String>(3)?),
-        bound_hash: row.get(4)?,
-        pre_image_hashes_json: row.get(5)?,
-        scope_summary: row.get(6)?,
-        status: parse_approval_status(&row.get::<_, String>(7)?),
-        expires_at: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        run_id: row
+            .get::<_, Option<String>>(3)?
+            .and_then(|s| GraphRunId::parse(s).ok()),
+        node_exec_id: row
+            .get::<_, Option<String>>(4)?
+            .and_then(|s| NodeExecutionId::parse(s).ok()),
+        approval_mode: parse_approval_mode(&row.get::<_, String>(5)?),
+        bound_hash: row.get(6)?,
+        pre_image_hashes_json: row.get(7)?,
+        scope_summary: row.get(8)?,
+        status: parse_approval_status(&row.get::<_, String>(9)?),
+        expires_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
         decisions: vec![],
     })
 }

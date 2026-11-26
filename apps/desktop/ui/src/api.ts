@@ -10,6 +10,13 @@ import type {
   ChangePlanDiff,
   ChangeRequestDetail,
   ChangeRequestSummary,
+  EventPollResult,
+  GraphDefinitionDetail,
+  GraphDefinitionSummary,
+  GraphRecoveryInspection,
+  GraphRunDetail,
+  GraphRunSummary,
+  GraphValidationResult,
   HarnessArtifactDetail,
   HarnessArtifactSummary,
   HarnessOverview,
@@ -18,8 +25,12 @@ import type {
   PlanOrigin,
   PlatformInfo,
   ProjectRecord,
+  ProviderProfileRecord,
+  ProviderValidationResult,
   RecoveryInspection,
   StorageStatus,
+  ToolAvailability,
+  ToolRecord,
 } from './types';
 
 export interface GantryApiClient {
@@ -83,6 +94,47 @@ export interface GantryApiClient {
   inspectHarnessRecovery(projectId?: string): Promise<RecoveryInspection>;
   recoverHarnessChange(changeId: string): Promise<ApplyStatusSummary>;
   listAuditEvents(projectId?: string, limit?: number): Promise<AuditEventRecord[]>;
+  // Mission 03: Graph Studio, Runtime, Tool Registry, Provider Profiles & Cursor Events
+  listGraphDefinitions?(projectId: string): Promise<GraphDefinitionSummary[]>;
+  getGraphDefinition?(projectId: string, relativePath: string): Promise<GraphDefinitionDetail>;
+  validateGraphDefinition?(req: {
+    project_id: string;
+    relative_path?: string | null;
+    raw_json?: string | null;
+    enforce_catalog?: boolean;
+  }): Promise<GraphValidationResult>;
+  startGraphRun?(req: {
+    project_id: string;
+    task_id?: string | null;
+    relative_path?: string | null;
+    raw_json?: string | null;
+    inputs: Record<string, unknown>;
+    granted_permissions: string[];
+  }): Promise<GraphRunDetail>;
+  listGraphRuns?(projectId?: string): Promise<GraphRunSummary[]>;
+  getGraphRun?(runId: string): Promise<GraphRunDetail>;
+  cancelGraphRun?(runId: string): Promise<GraphRunDetail>;
+  resumeGraphRun?(req: {
+    run_id: string;
+    granted_permissions: string[];
+    intervention_resolution?: string | null;
+  }): Promise<GraphRunDetail>;
+  inspectGraphRecovery?(projectId?: string): Promise<GraphRecoveryInspection>;
+  recoverGraphRun?(runId: string, grantedPermissions?: string[]): Promise<GraphRunDetail>;
+  listTools?(projectId?: string): Promise<ToolRecord[]>;
+  setToolAvailability?(req: {
+    tool_id: string;
+    version: string;
+    project_id?: string | null;
+    availability: ToolAvailability;
+    rationale: string;
+  }): Promise<ToolRecord>;
+  listProviderProfiles?(projectId?: string): Promise<ProviderProfileRecord[]>;
+  validateProviderProfile?(
+    profileId: string,
+    projectId?: string,
+  ): Promise<ProviderValidationResult>;
+  pollEvents?(projectId?: string, afterSeq?: number, limit?: number): Promise<EventPollResult>;
   subscribeEvents(onEvent: (eventType: string) => void): Promise<() => void>;
 }
 
@@ -128,6 +180,42 @@ export const tauriApiClient: GantryApiClient = {
   listAuditEvents: (projectId, limit) =>
     invoke<AuditEventRecord[]>('list_audit_events', {
       projectId: projectId ?? null,
+      limit: limit ?? 100,
+    }),
+  listGraphDefinitions: (projectId) =>
+    invoke<GraphDefinitionSummary[]>('list_graph_definitions', { projectId }),
+  getGraphDefinition: (projectId, relativePath) =>
+    invoke<GraphDefinitionDetail>('get_graph_definition', { projectId, relativePath }),
+  validateGraphDefinition: (request) =>
+    invoke<GraphValidationResult>('validate_graph_definition', { request }),
+  startGraphRun: (request) => invoke<GraphRunDetail>('start_graph_run', { request }),
+  listGraphRuns: (projectId) =>
+    invoke<GraphRunSummary[]>('list_graph_runs', { projectId: projectId ?? null }),
+  getGraphRun: (runId) => invoke<GraphRunDetail>('get_graph_run', { runId }),
+  cancelGraphRun: (runId) => invoke<GraphRunDetail>('cancel_graph_run', { runId }),
+  resumeGraphRun: (request) => invoke<GraphRunDetail>('resume_graph_run', { request }),
+  inspectGraphRecovery: (projectId) =>
+    invoke<GraphRecoveryInspection>('inspect_graph_recovery', { projectId: projectId ?? null }),
+  recoverGraphRun: (runId, grantedPermissions) =>
+    invoke<GraphRunDetail>('recover_graph_run', {
+      runId,
+      grantedPermissions: grantedPermissions ?? [],
+    }),
+  listTools: (projectId) =>
+    invoke<ToolRecord[]>('list_tools', { projectId: projectId ?? null }),
+  setToolAvailability: (request) =>
+    invoke<ToolRecord>('set_tool_availability', { request }),
+  listProviderProfiles: (projectId) =>
+    invoke<ProviderProfileRecord[]>('list_provider_profiles', { projectId: projectId ?? null }),
+  validateProviderProfile: (profileId, projectId) =>
+    invoke<ProviderValidationResult>('validate_provider_profile', {
+      profileId,
+      projectId: projectId ?? null,
+    }),
+  pollEvents: (projectId, afterSeq, limit) =>
+    invoke<EventPollResult>('poll_events', {
+      projectId: projectId ?? null,
+      afterSeq: afterSeq ?? 0,
       limit: limit ?? 100,
     }),
   subscribeEvents: async (onEvent) => {

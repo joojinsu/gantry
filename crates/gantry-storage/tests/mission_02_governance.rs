@@ -137,7 +137,7 @@ fn upgrade_from_mission_01_v1_database_preserves_existing_data_and_applies_v2() 
     // 2. Reopen with latest migrations (v1 -> v2).
     let v2 = SqliteStorage::open_and_migrate(DatabaseConfig::for_path(&db_path)).expect("upgrade");
     let st_v2 = v2.get_storage_status().expect("v2 status");
-    assert_eq!(st_v2.applied_migrations.len(), 2);
+    assert!(st_v2.applied_migrations.len() >= 2);
     assert_eq!(st_v2.applied_migrations[1].version, 2);
     assert_eq!(st_v2.canonical_tables_present, 20);
     assert!(st_v2.quick_check_ok);

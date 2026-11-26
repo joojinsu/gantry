@@ -50,6 +50,11 @@ pub const MIGRATIONS: &[SqlMigration] = &[
         name: "0002_mission_02_harness_governance",
         sql: include_str!("../../../migrations/0002_mission_02_harness_governance.sql"),
     },
+    SqlMigration {
+        version: 3,
+        name: "0003_mission_03_graph_tool_provider",
+        sql: include_str!("../../../migrations/0003_mission_03_graph_tool_provider.sql"),
+    },
 ];
 
 pub fn sha256_hex(content: &str) -> String {

@@ -3,6 +3,7 @@ pub mod ids;
 pub mod lifecycle;
 pub mod models;
 pub mod time;
+pub mod validation;
 
 pub use error::{DomainError, DomainResult};
 pub use ids::{
@@ -17,6 +18,9 @@ pub use lifecycle::{
 };
 pub use models::{
     ArtifactKind, ChangeOperationKind, DiagnosticSeverity, ExpectedFileState, HarnessDiagnostic,
-    ItemApplyState, PlanOrigin, ProtectionLevel, ValidationStatus,
+    ItemApplyState, PlanOrigin, ProtectionLevel, SideEffectClass, ValidationStatus,
 };
 pub use time::UtcTimestamp;
+pub use validation::{
+    ValidationFileInput, ValidationScope, ValidatorPort, ValidatorRequest, ValidatorResult,
+};

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod graph_repository;
 pub mod migrations;
 pub mod repository;
 pub mod sqlite;

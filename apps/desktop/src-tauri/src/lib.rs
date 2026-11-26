@@ -1,17 +1,23 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gantry_adapters::{LocalFilesystemAdapter, LocalPathsAdapter};
+use gantry_adapters::{
+    BuiltinToolExecutor, LocalFilesystemAdapter, LocalPathsAdapter, MockAgentProvider,
+};
 use gantry_app::{
     AppError, AppResult, ApplyStatusSummary, ApprovalRequestRecord, AuditEventRecord,
     ChangePlanDiff, ChangeRequestDetail, ChangeRequestSummary, CreateChangeRequestInput,
-    CreateRollbackRequestInput, DenyApprovalCommand, GrantApprovalCommand, HarnessArtifactDetail,
-    HarnessArtifactSummary, HarnessOverview, HarnessScanResult, HarnessSnapshotSummary,
-    HarnessValidationResult, PlatformApi, PlatformApp, PlatformInfo, ProjectRecord,
-    RecoveryInspection, RegisterProjectRequest, RequestContext, SetChangePlanInput, StorageStatus,
-    UpdateProjectMetadataRequest,
+    CreateRollbackRequestInput, DenyApprovalCommand, EventPollResult, GrantApprovalCommand,
+    GraphDefinitionDetail, GraphDefinitionSummary, GraphRecoveryInspection, GraphRunDetail,
+    GraphRunSummary, GraphValidationResult, HarnessArtifactDetail, HarnessArtifactSummary,
+    HarnessOverview, HarnessScanResult, HarnessSnapshotSummary, HarnessValidationResult,
+    PlatformApi, PlatformApp, PlatformInfo, ProjectRecord, ProviderProfileRecord,
+    ProviderValidationResult, RecoveryInspection, RegisterProjectRequest,
+    RegisterProviderProfileInput, RegisterToolInput, RequestContext, ResumeGraphRunInput,
+    SetChangePlanInput, SetToolAvailabilityInput, StartGraphRunInput, StorageStatus, ToolRecord,
+    ToolValidationResult, UpdateProjectMetadataRequest, ValidateGraphInput,
 };
-use gantry_domain::{ChangeRequestId, HarnessSnapshotId, ProjectId};
+use gantry_domain::{ChangeRequestId, GraphRunId, HarnessSnapshotId, ProjectId};
 use gantry_storage::{DatabaseConfig, SqliteStorage};
 use tauri::{AppHandle, Emitter, State};
 
@@ -25,7 +31,18 @@ impl DesktopAppState {
         let db_path = LocalPathsAdapter::resolve_database_path(db_override)?;
         let storage = SqliteStorage::open_and_migrate(DatabaseConfig::for_path(db_path))?;
         let fs_adapter = LocalFilesystemAdapter::new();
-        let app = PlatformApp::new(Arc::new(storage), Arc::new(fs_adapter));
+        let tool_exec = BuiltinToolExecutor::new();
+        let provider = MockAgentProvider::new();
+        let app = PlatformApp::with_runtime(
+            Arc::new(storage),
+            Arc::new(fs_adapter),
+            Arc::new(tool_exec),
+            Arc::new(provider),
+        );
+        app.seed_builtin_catalog(
+            &BuiltinToolExecutor::builtin_tool_definitions(),
+            &MockAgentProvider::default_provider_profiles(),
+        )?;
         Ok(Self { api: Arc::new(app) })
     }
 
@@ -373,6 +390,272 @@ fn list_audit_events(
     )
 }
 
+// Graph Studio & Runtime Tauri commands (thin adapters over PlatformApi)
+#[tauri::command]
+fn list_graph_definitions(
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+) -> Result<Vec<GraphDefinitionSummary>, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    state
+        .api
+        .list_graph_definitions(&DesktopAppState::gui_ctx(), &pid)
+}
+
+#[tauri::command]
+fn get_graph_definition(
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+    relative_path: String,
+) -> Result<GraphDefinitionDetail, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    state
+        .api
+        .get_graph_definition(&DesktopAppState::gui_ctx(), &pid, &relative_path)
+}
+
+#[tauri::command]
+fn validate_graph_definition(
+    state: State<'_, DesktopAppState>,
+    request: ValidateGraphInput,
+) -> Result<GraphValidationResult, AppError> {
+    state
+        .api
+        .validate_graph_definition(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn start_graph_run(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: StartGraphRunInput,
+) -> Result<GraphRunDetail, AppError> {
+    let detail = state
+        .api
+        .start_graph_run(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "GraphRunUpdated",
+        serde_json::json!({ "run_id": detail.run.run_id, "status": detail.run.status }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn get_graph_run(
+    state: State<'_, DesktopAppState>,
+    run_id: String,
+) -> Result<GraphRunDetail, AppError> {
+    let rid = GraphRunId::parse(run_id)?;
+    state.api.get_graph_run(&DesktopAppState::gui_ctx(), &rid)
+}
+
+#[tauri::command]
+fn list_graph_runs(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+) -> Result<Vec<GraphRunSummary>, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .list_graph_runs(&DesktopAppState::gui_ctx(), pid.as_ref())
+}
+
+#[tauri::command]
+fn cancel_graph_run(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    run_id: String,
+) -> Result<GraphRunDetail, AppError> {
+    let rid = GraphRunId::parse(run_id)?;
+    let detail = state
+        .api
+        .cancel_graph_run(&DesktopAppState::gui_ctx(), &rid)?;
+    emit_ui_event(
+        &app,
+        "GraphRunUpdated",
+        serde_json::json!({ "run_id": detail.run.run_id, "status": detail.run.status }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn resume_graph_run(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: ResumeGraphRunInput,
+) -> Result<GraphRunDetail, AppError> {
+    let detail = state
+        .api
+        .resume_graph_run(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "GraphRunUpdated",
+        serde_json::json!({ "run_id": detail.run.run_id, "status": detail.run.status }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn inspect_graph_recovery(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+) -> Result<GraphRecoveryInspection, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .inspect_graph_recovery(&DesktopAppState::gui_ctx(), pid.as_ref())
+}
+
+#[tauri::command]
+fn recover_graph_run(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    run_id: String,
+    granted_permissions: Option<Vec<String>>,
+) -> Result<GraphRunDetail, AppError> {
+    let rid = GraphRunId::parse(run_id)?;
+    let detail = state.api.recover_graph_run(
+        &DesktopAppState::gui_ctx(),
+        &rid,
+        granted_permissions.unwrap_or_default(),
+    )?;
+    emit_ui_event(
+        &app,
+        "GraphRunUpdated",
+        serde_json::json!({ "run_id": detail.run.run_id, "status": detail.run.status }),
+    );
+    Ok(detail)
+}
+
+// Tool Registry Tauri commands
+#[tauri::command]
+fn list_tools(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+) -> Result<Vec<ToolRecord>, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .list_tools(&DesktopAppState::gui_ctx(), pid.as_ref())
+}
+
+#[tauri::command]
+fn get_tool(
+    state: State<'_, DesktopAppState>,
+    tool_id: String,
+    version: String,
+    project_id: Option<String>,
+) -> Result<ToolRecord, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state.api.get_tool(
+        &DesktopAppState::gui_ctx(),
+        &tool_id,
+        &version,
+        pid.as_ref(),
+    )
+}
+
+#[tauri::command]
+fn register_tool(
+    state: State<'_, DesktopAppState>,
+    request: RegisterToolInput,
+) -> Result<ToolRecord, AppError> {
+    state
+        .api
+        .register_tool(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn validate_tool_definition(
+    state: State<'_, DesktopAppState>,
+    request: RegisterToolInput,
+) -> Result<ToolValidationResult, AppError> {
+    state
+        .api
+        .validate_tool_definition(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn set_tool_availability(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: SetToolAvailabilityInput,
+) -> Result<ToolRecord, AppError> {
+    let rec = state
+        .api
+        .set_tool_availability(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "ToolAvailabilityChanged",
+        serde_json::json!({ "tool_id": rec.tool_id, "version": rec.version, "availability": rec.availability }),
+    );
+    Ok(rec)
+}
+
+// Agent Provider / Model Profile Tauri commands (secrets masked; never exposed)
+#[tauri::command]
+fn list_provider_profiles(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+) -> Result<Vec<ProviderProfileRecord>, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .list_provider_profiles(&DesktopAppState::gui_ctx(), pid.as_ref())
+}
+
+#[tauri::command]
+fn get_provider_profile(
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+    project_id: Option<String>,
+) -> Result<ProviderProfileRecord, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .get_provider_profile(&DesktopAppState::gui_ctx(), &profile_id, pid.as_ref())
+}
+
+#[tauri::command]
+fn register_provider_profile(
+    state: State<'_, DesktopAppState>,
+    request: RegisterProviderProfileInput,
+) -> Result<ProviderProfileRecord, AppError> {
+    state
+        .api
+        .register_provider_profile(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn validate_provider_profile(
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+    project_id: Option<String>,
+) -> Result<ProviderValidationResult, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .validate_provider_profile(&DesktopAppState::gui_ctx(), &profile_id, pid.as_ref())
+}
+
+// Event cursor catch-up for UI reconnect
+#[tauri::command]
+fn poll_events(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+    after_seq: Option<i64>,
+    limit: Option<usize>,
+) -> Result<EventPollResult, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state.api.poll_events(
+        &DesktopAppState::gui_ctx(),
+        pid.as_ref(),
+        after_seq.unwrap_or(0),
+        limit.unwrap_or(100),
+    )
+}
+
 pub fn run() {
     let app_state = DesktopAppState::initialize(None)
         .expect("failed to initialize Gantry desktop application state");
@@ -408,6 +691,26 @@ pub fn run() {
             inspect_harness_recovery,
             recover_harness_change,
             list_audit_events,
+            list_graph_definitions,
+            get_graph_definition,
+            validate_graph_definition,
+            start_graph_run,
+            get_graph_run,
+            list_graph_runs,
+            cancel_graph_run,
+            resume_graph_run,
+            inspect_graph_recovery,
+            recover_graph_run,
+            list_tools,
+            get_tool,
+            register_tool,
+            validate_tool_definition,
+            set_tool_availability,
+            list_provider_profiles,
+            get_provider_profile,
+            register_provider_profile,
+            validate_provider_profile,
+            poll_events,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gantry desktop application");
@@ -442,7 +745,7 @@ mod tests {
         assert_eq!(status.journal_mode, "wal");
         assert!(status.foreign_keys_enabled);
         assert_eq!(status.canonical_tables_present, 20);
-        assert_eq!(status.applied_migrations.len(), 2);
+        assert_eq!(status.applied_migrations.len(), 3);
 
         // Verify Mission 02 Project Registry + Harness Scan work through DesktopAppState.
         let ctx = RequestContext::for_gui("desktop-test");

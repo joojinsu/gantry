@@ -5,17 +5,18 @@ use chrono::Duration;
 use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
     ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId, ChangeRequestStatus,
-    DiagnosticSeverity, ExpectedFileState, HarnessSnapshotId, ItemApplyState, PlanOrigin,
-    ProjectId, ProjectStatus, ProtectionLevel, ScanId, UtcTimestamp, ValidationReportId,
-    ValidationStatus,
+    DiagnosticSeverity, ExpectedFileState, GraphRunId, GraphRunStatus, HarnessSnapshotId,
+    ItemApplyState, NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel,
+    ScanId, UtcTimestamp, ValidationReportId, ValidationStatus, ValidatorPort,
 };
+use gantry_graph::{AgentProviderPort, ToolExecutorPort};
 use gantry_harness::{
     classify_artifact_path, compute_overall_status, compute_plan_hash, generate_unified_diff,
     is_binary_bytes, is_forbidden_relative_path, normalize_project_relative_path, parse_manifest,
     parse_policy, parse_reference_doc, parse_skill, parse_validator, resolve_protection_level,
-    sha256_bytes, validate_harness_bundle, validate_proposed_change, CanonicalPlanOpDigest,
-    HarnessSourceFile, PolicyDocument, MAX_ARTIFACT_FILE_BYTES, MAX_PLAN_OPERATIONS,
-    MAX_PLAN_TOTAL_BYTES,
+    sha256_bytes, validate_harness_bundle, validate_proposed_change, AuthoritativeHarnessValidator,
+    CanonicalPlanOpDigest, HarnessSourceFile, PolicyDocument, MAX_ARTIFACT_FILE_BYTES,
+    MAX_PLAN_OPERATIONS, MAX_PLAN_TOTAL_BYTES,
 };
 
 use crate::commands::{ActorRef, DenyApprovalCommand, GrantApprovalCommand, RequestContext};
@@ -28,6 +29,13 @@ use crate::dto::{
     RegisterProjectRequest, SetChangePlanInput, UpdateProjectMetadataRequest,
 };
 use crate::error::{AppError, AppResult};
+use crate::graph_dto::{
+    EventPollResult, GraphDefinitionDetail, GraphDefinitionSummary, GraphRecoveryInspection,
+    GraphRunDetail, GraphRunSummary, GraphValidationResult, ProviderProfileRecord,
+    ProviderValidationResult, RegisterProviderProfileInput, RegisterToolInput, ResumeGraphRunInput,
+    SetToolAvailabilityInput, StartGraphRunInput, ToolRecord, ToolValidationResult,
+    ValidateGraphInput,
+};
 use crate::ports::{
     ApplyFaultHook, ApplyFaultPoint, CommitScanPayload, FsApplyOperation, FsRollbackOperation,
     FsRollbackOutcome, HarnessFsPort, NewApprovalRequestRow, NewAuditEventRow, NewChangeRequestRow,
@@ -178,12 +186,126 @@ pub trait PlatformApi: Send + Sync {
         project_id: Option<&ProjectId>,
         limit: usize,
     ) -> AppResult<Vec<AuditEventRecord>>;
+
+    // Graph Definitions & Static Compilation (Mission 03)
+    fn list_graph_definitions(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<Vec<GraphDefinitionSummary>>;
+    fn get_graph_definition(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+        relative_path: &str,
+    ) -> AppResult<GraphDefinitionDetail>;
+    fn validate_graph_definition(
+        &self,
+        ctx: &RequestContext,
+        req: ValidateGraphInput,
+    ) -> AppResult<GraphValidationResult>;
+
+    // Graph Execution Runtime & Recovery (Mission 03)
+    fn start_graph_run(
+        &self,
+        ctx: &RequestContext,
+        req: StartGraphRunInput,
+    ) -> AppResult<GraphRunDetail>;
+    fn get_graph_run(&self, ctx: &RequestContext, run_id: &GraphRunId)
+        -> AppResult<GraphRunDetail>;
+    fn list_graph_runs(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<GraphRunSummary>>;
+    fn cancel_graph_run(
+        &self,
+        ctx: &RequestContext,
+        run_id: &GraphRunId,
+    ) -> AppResult<GraphRunDetail>;
+    fn resume_graph_run(
+        &self,
+        ctx: &RequestContext,
+        req: ResumeGraphRunInput,
+    ) -> AppResult<GraphRunDetail>;
+    fn inspect_graph_recovery(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<GraphRecoveryInspection>;
+    fn recover_graph_run(
+        &self,
+        ctx: &RequestContext,
+        run_id: &GraphRunId,
+        granted_permissions: Vec<String>,
+    ) -> AppResult<GraphRunDetail>;
+
+    // Tool Registry (Mission 03)
+    fn register_tool(&self, ctx: &RequestContext, req: RegisterToolInput) -> AppResult<ToolRecord>;
+    fn list_tools(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<ToolRecord>>;
+    fn get_tool(
+        &self,
+        ctx: &RequestContext,
+        tool_id: &str,
+        version: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<ToolRecord>;
+    fn validate_tool_definition(
+        &self,
+        ctx: &RequestContext,
+        req: RegisterToolInput,
+    ) -> AppResult<ToolValidationResult>;
+    fn set_tool_availability(
+        &self,
+        ctx: &RequestContext,
+        req: SetToolAvailabilityInput,
+    ) -> AppResult<ToolRecord>;
+
+    // Agent Provider & Model Profiles (Mission 03)
+    fn register_provider_profile(
+        &self,
+        ctx: &RequestContext,
+        req: RegisterProviderProfileInput,
+    ) -> AppResult<ProviderProfileRecord>;
+    fn list_provider_profiles(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<ProviderProfileRecord>>;
+    fn get_provider_profile(
+        &self,
+        ctx: &RequestContext,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<ProviderProfileRecord>;
+    fn validate_provider_profile(
+        &self,
+        ctx: &RequestContext,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<ProviderValidationResult>;
+
+    // Cursor-Based Event Stream Catch-Up (CLI & GUI Reconnect)
+    fn poll_events(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+        after_seq: i64,
+        limit: usize,
+    ) -> AppResult<EventPollResult>;
 }
 
 /// Shared Application composition service wired by CLI and Desktop composition roots.
 pub struct PlatformApp {
-    storage: Arc<dyn StoragePort>,
-    fs: Arc<dyn HarnessFsPort>,
+    pub(crate) storage: Arc<dyn StoragePort>,
+    pub(crate) fs: Arc<dyn HarnessFsPort>,
+    pub(crate) validator: Arc<dyn ValidatorPort>,
+    pub(crate) tool_executor: Option<Arc<dyn ToolExecutorPort>>,
+    pub(crate) agent_provider: Option<Arc<dyn AgentProviderPort>>,
     product_version: String,
 }
 
@@ -192,8 +314,39 @@ impl PlatformApp {
         Self {
             storage,
             fs,
+            validator: Arc::new(AuthoritativeHarnessValidator::new()),
+            tool_executor: None,
+            agent_provider: None,
             product_version: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    /// Composes `PlatformApp` with Graph Runtime tool executor and agent provider ports,
+    /// using the single authoritative `AuthoritativeHarnessValidator` (REV-01).
+    pub fn with_runtime(
+        storage: Arc<dyn StoragePort>,
+        fs: Arc<dyn HarnessFsPort>,
+        tool_executor: Arc<dyn ToolExecutorPort>,
+        agent_provider: Arc<dyn AgentProviderPort>,
+    ) -> Self {
+        Self {
+            storage,
+            fs,
+            validator: Arc::new(AuthoritativeHarnessValidator::new()),
+            tool_executor: Some(tool_executor),
+            agent_provider: Some(agent_provider),
+            product_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    pub fn with_validator(mut self, validator: Arc<dyn ValidatorPort>) -> Self {
+        self.validator = validator;
+        self
+    }
+
+    /// Returns the authoritative `ValidatorPort` shared by Graph `ValidatorNode` and Loop `Validating` (REV-01).
+    pub fn validator_port(&self) -> Arc<dyn ValidatorPort> {
+        Arc::clone(&self.validator)
     }
 
     pub fn with_version(
@@ -204,6 +357,9 @@ impl PlatformApp {
         Self {
             storage,
             fs,
+            validator: Arc::new(AuthoritativeHarnessValidator::new()),
+            tool_executor: None,
+            agent_provider: None,
             product_version: version.into(),
         }
     }
@@ -873,7 +1029,7 @@ impl PlatformApp {
         Err(trigger_err)
     }
 
-    fn require_project(&self, project_id: &ProjectId) -> AppResult<ProjectRecord> {
+    pub(crate) fn require_project(&self, project_id: &ProjectId) -> AppResult<ProjectRecord> {
         let mut rec = self
             .storage
             .get_project(project_id)?
@@ -1156,7 +1312,7 @@ impl PlatformApp {
         })
     }
 
-    fn actor_label(actor: &ActorRef) -> String {
+    pub(crate) fn actor_label(actor: &ActorRef) -> String {
         match actor {
             ActorRef::CliUser => "cli_user".to_string(),
             ActorRef::GuiUser => "gui_user".to_string(),
@@ -1165,7 +1321,7 @@ impl PlatformApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_audit(
+    pub(crate) fn record_audit(
         &self,
         ctx: &RequestContext,
         project_id: Option<&ProjectId>,
@@ -1188,7 +1344,7 @@ impl PlatformApp {
         });
     }
 
-    fn emit_event(
+    pub(crate) fn emit_event(
         &self,
         ctx: &RequestContext,
         project_id: Option<&ProjectId>,
@@ -2245,6 +2401,13 @@ impl PlatformApi for PlatformApp {
                     message: "this change requires ExplicitGate approval mode".to_string(),
                 });
             }
+        } else if approval.approval_mode == ApprovalMode::ExplicitGate
+            && cmd.approval_mode != ApprovalMode::ExplicitGate
+        {
+            return Err(AppError::PolicyViolation {
+                rule: "EXPLICIT_GATE_REQUIRED".to_string(),
+                message: "this graph approval gate requires ExplicitGate approval mode".to_string(),
+            });
         }
 
         let now_str = now.to_rfc3339_utc();
@@ -2343,6 +2506,53 @@ impl PlatformApi for PlatformApp {
             Some(ChangeRequestStatus::Rejected),
             &now_str,
         )?;
+
+        // If this approval belonged to a Graph ApprovalGateNode, cancel node and waiting run cleanly.
+        if let Some(ref node_exec_id) = approval.node_exec_id {
+            let _ = self.storage.update_node_execution(
+                node_exec_id,
+                NodeExecutionStatus::Cancelled,
+                None,
+                None,
+                None,
+                Some("APPROVAL_DENIED"),
+                Some(cmd.rationale.trim()),
+                None,
+                Some(&now_str),
+                &now_str,
+            );
+            let runs = self.storage.list_graph_runs(Some(&approval.project_id))?;
+            for r in runs {
+                if r.status == GraphRunStatus::WaitingApproval {
+                    let execs = self.storage.list_node_executions(&r.run_id)?;
+                    if execs.iter().any(|e| &e.node_exec_id == node_exec_id) {
+                        if let Ok(j) = self.storage.append_graph_journal(
+                            &r.run_id,
+                            "ApprovalDenied",
+                            &serde_json::json!({
+                                "approval_id": approval.approval_id,
+                                "rationale": cmd.rationale.trim(),
+                            })
+                            .to_string(),
+                            &now_str,
+                        ) {
+                            let _ = self.storage.update_graph_run_state(
+                                &r.run_id,
+                                GraphRunStatus::Cancelled,
+                                j.journal_seq,
+                                &r.usage,
+                                Some("APPROVAL_DENIED"),
+                                Some(cmd.rationale.trim()),
+                                None,
+                                None,
+                                &now_str,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        }
 
         self.record_audit(
             ctx,
@@ -2821,5 +3031,169 @@ impl PlatformApi for PlatformApp {
     ) -> AppResult<Vec<AuditEventRecord>> {
         self.storage
             .list_audit_events(project_id, limit.clamp(1, 500))
+    }
+
+    fn list_graph_definitions(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<Vec<GraphDefinitionSummary>> {
+        self.list_graph_definitions_impl(ctx, project_id)
+    }
+
+    fn get_graph_definition(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+        relative_path: &str,
+    ) -> AppResult<GraphDefinitionDetail> {
+        self.get_graph_definition_impl(ctx, project_id, relative_path)
+    }
+
+    fn validate_graph_definition(
+        &self,
+        ctx: &RequestContext,
+        req: ValidateGraphInput,
+    ) -> AppResult<GraphValidationResult> {
+        self.validate_graph_definition_impl(ctx, req)
+    }
+
+    fn start_graph_run(
+        &self,
+        ctx: &RequestContext,
+        req: StartGraphRunInput,
+    ) -> AppResult<GraphRunDetail> {
+        self.start_graph_run_impl(ctx, req)
+    }
+
+    fn get_graph_run(
+        &self,
+        ctx: &RequestContext,
+        run_id: &GraphRunId,
+    ) -> AppResult<GraphRunDetail> {
+        self.get_graph_run_impl(ctx, run_id)
+    }
+
+    fn list_graph_runs(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<GraphRunSummary>> {
+        self.list_graph_runs_impl(ctx, project_id)
+    }
+
+    fn cancel_graph_run(
+        &self,
+        ctx: &RequestContext,
+        run_id: &GraphRunId,
+    ) -> AppResult<GraphRunDetail> {
+        self.cancel_graph_run_impl(ctx, run_id)
+    }
+
+    fn resume_graph_run(
+        &self,
+        ctx: &RequestContext,
+        req: ResumeGraphRunInput,
+    ) -> AppResult<GraphRunDetail> {
+        self.resume_graph_run_impl(ctx, req)
+    }
+
+    fn inspect_graph_recovery(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<GraphRecoveryInspection> {
+        self.inspect_graph_recovery_impl(ctx, project_id)
+    }
+
+    fn recover_graph_run(
+        &self,
+        ctx: &RequestContext,
+        run_id: &GraphRunId,
+        granted_permissions: Vec<String>,
+    ) -> AppResult<GraphRunDetail> {
+        self.recover_graph_run_impl(ctx, run_id, &granted_permissions)
+    }
+
+    fn register_tool(&self, ctx: &RequestContext, req: RegisterToolInput) -> AppResult<ToolRecord> {
+        self.register_tool_impl(ctx, req)
+    }
+
+    fn list_tools(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<ToolRecord>> {
+        self.list_tools_impl(ctx, project_id)
+    }
+
+    fn get_tool(
+        &self,
+        ctx: &RequestContext,
+        tool_id: &str,
+        version: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<ToolRecord> {
+        self.get_tool_impl(ctx, tool_id, version, project_id)
+    }
+
+    fn validate_tool_definition(
+        &self,
+        _ctx: &RequestContext,
+        req: RegisterToolInput,
+    ) -> AppResult<ToolValidationResult> {
+        Ok(self.validate_tool_definition_impl(&req))
+    }
+
+    fn set_tool_availability(
+        &self,
+        ctx: &RequestContext,
+        req: SetToolAvailabilityInput,
+    ) -> AppResult<ToolRecord> {
+        self.set_tool_availability_impl(ctx, req)
+    }
+
+    fn register_provider_profile(
+        &self,
+        ctx: &RequestContext,
+        req: RegisterProviderProfileInput,
+    ) -> AppResult<ProviderProfileRecord> {
+        self.register_provider_profile_impl(ctx, req)
+    }
+
+    fn list_provider_profiles(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<ProviderProfileRecord>> {
+        self.list_provider_profiles_impl(ctx, project_id)
+    }
+
+    fn get_provider_profile(
+        &self,
+        ctx: &RequestContext,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<ProviderProfileRecord> {
+        self.get_provider_profile_impl(ctx, profile_id, project_id)
+    }
+
+    fn validate_provider_profile(
+        &self,
+        ctx: &RequestContext,
+        profile_id: &str,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<ProviderValidationResult> {
+        self.validate_provider_profile_impl(ctx, profile_id, project_id)
+    }
+
+    fn poll_events(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+        after_seq: i64,
+        limit: usize,
+    ) -> AppResult<EventPollResult> {
+        self.poll_events_impl(ctx, project_id, after_seq, limit)
     }
 }

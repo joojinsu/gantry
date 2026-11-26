@@ -1,9 +1,9 @@
 use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
     ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId, ChangeRequestStatus,
-    CorrelationId, ExpectedFileState, HarnessArtifactId, HarnessDiagnostic, HarnessSnapshotId,
-    ItemApplyState, PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel, ScanId, UtcTimestamp,
-    ValidationReportId, ValidationStatus,
+    CorrelationId, ExpectedFileState, GraphRunId, HarnessArtifactId, HarnessDiagnostic,
+    HarnessSnapshotId, ItemApplyState, NodeExecutionId, PlanOrigin, ProjectId, ProjectStatus,
+    ProtectionLevel, ScanId, UtcTimestamp, ValidationReportId, ValidationStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +213,10 @@ pub struct ApprovalRequestRecord {
     pub approval_id: ApprovalRequestId,
     pub project_id: ProjectId,
     pub change_id: Option<ChangeRequestId>,
+    #[serde(default)]
+    pub run_id: Option<GraphRunId>,
+    #[serde(default)]
+    pub node_exec_id: Option<NodeExecutionId>,
     pub approval_mode: ApprovalMode,
     pub bound_hash: String,
     pub pre_image_hashes_json: String,

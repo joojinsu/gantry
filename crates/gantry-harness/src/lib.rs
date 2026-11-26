@@ -8,6 +8,7 @@ pub mod parser;
 pub mod planner;
 pub mod schema;
 pub mod validator;
+pub mod validator_port;
 
 use gantry_domain::{ApprovalMode, ChangeOrigin, ChangeRequestId, ChangeRequestStatus, ProjectId};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,7 @@ pub use validator::{
     compute_overall_status, resolve_protection_level, validate_harness_bundle,
     validate_proposed_change, ClassifiedArtifact, HarnessSourceFile, ValidatedHarnessState,
 };
+pub use validator_port::{AuthoritativeHarnessValidator, AUTHORITATIVE_VALIDATOR_VERSION};
 
 /// Canonical configuration format baseline ratified by OD-003.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

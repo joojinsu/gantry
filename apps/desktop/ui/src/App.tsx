@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { formatBackendError, tauriApiClient, type GantryApiClient } from './api';
+import { CatalogWorkspace } from './CatalogWorkspace';
+import { GraphStudioWorkspace } from './GraphStudioWorkspace';
 import type {
   ApplyStatusSummary,
   AuditEventRecord,
@@ -16,7 +18,7 @@ import type {
   StorageStatus,
 } from './types';
 
-type TabKey = 'projects' | 'harness' | 'changes';
+type TabKey = 'projects' | 'harness' | 'changes' | 'graphs' | 'catalog';
 
 interface AppProps {
   client?: GantryApiClient;
@@ -475,6 +477,24 @@ export function App({ client = tauriApiClient }: AppProps) {
           onClick={() => setActiveTab('changes')}
         >
           Change Governance ({changes.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'graphs'}
+          className={activeTab === 'graphs' ? 'tab active' : 'tab'}
+          onClick={() => setActiveTab('graphs')}
+        >
+          Graph Studio
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'catalog'}
+          className={activeTab === 'catalog' ? 'tab active' : 'tab'}
+          onClick={() => setActiveTab('catalog')}
+        >
+          Tools &amp; Providers
         </button>
       </nav>
 
@@ -988,6 +1008,24 @@ export function App({ client = tauriApiClient }: AppProps) {
             )}
           </section>
         </main>
+      )}
+
+      {activeTab === 'graphs' && (
+        <GraphStudioWorkspace
+          client={client}
+          selectedProject={selectedProject}
+          onNotice={setBannerNotice}
+          onError={setBannerError}
+        />
+      )}
+
+      {activeTab === 'catalog' && (
+        <CatalogWorkspace
+          client={client}
+          selectedProject={selectedProject}
+          onNotice={setBannerNotice}
+          onError={setBannerError}
+        />
       )}
     </div>
   );

@@ -130,20 +130,61 @@ pub enum GraphRunStatus {
 }
 
 impl GraphRunStatus {
+    pub fn is_completed(self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "Created",
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::WaitingApproval => "WaitingApproval",
+            Self::Cancelling => "Cancelling",
+            Self::Interrupted => "Interrupted",
+            Self::Recovering => "Recovering",
+            Self::NeedsIntervention => "NeedsIntervention",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Created" => Some(Self::Created),
+            "Queued" => Some(Self::Queued),
+            "Running" => Some(Self::Running),
+            "WaitingApproval" => Some(Self::WaitingApproval),
+            "Cancelling" => Some(Self::Cancelling),
+            "Interrupted" => Some(Self::Interrupted),
+            "Recovering" => Some(Self::Recovering),
+            "NeedsIntervention" => Some(Self::NeedsIntervention),
+            "Succeeded" => Some(Self::Succeeded),
+            "Failed" => Some(Self::Failed),
+            "Cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
     pub fn can_transition_to(self, next: Self) -> bool {
         use GraphRunStatus::*;
         matches!(
             (self, next),
             (Created, Queued | Failed | Cancelled)
-                | (Queued, Running | Cancelled)
+                | (Queued, Running | Failed | Cancelled)
                 | (
                     Running,
                     WaitingApproval | Cancelling | Interrupted | Succeeded | Failed
                 )
-                | (WaitingApproval, Running | Cancelled)
+                | (WaitingApproval, Running | Failed | Cancelled)
                 | (Cancelling, Cancelled)
-                | (Interrupted, Recovering)
-                | (Recovering, Running | NeedsIntervention | Failed)
+                | (Interrupted, Recovering | Cancelled)
+                | (Recovering, Running | NeedsIntervention | Failed | Cancelled)
                 | (NeedsIntervention, Running | Failed | Cancelled)
         )
     }

@@ -1,10 +1,10 @@
 # Engineering Platform — Current Project State
 
-- Last Updated: 2026-11-25
-- Current Mission: NONE (Mission 02 Complete — Awaiting User Review, Git Approval & Mission 03 Authorization)
-- Current Status: MISSION-02 PASS / UNCOMMITTED WORKING TREE / AWAITING USER APPROVAL
-- Last Completed Mission: MISSION-02 (2026-11-25, PASS)
-- Next Action: Mission 02 완료 보고서·Diff 검토, Git 커밋/푸시 승인 여부 결정 및 Mission 03 (Graph Runtime & Tool/Agent Contracts) 승인 대기
+- Last Updated: 2026-11-26
+- Current Mission: NONE (Mission 03 + M03-HARDEN-01 Complete — Awaiting User Review, Git Approval & Mission 04 Authorization)
+- Current Status: MISSION-03 + M03-HARDEN-01 PASS / UNCOMMITTED WORKING TREE / AWAITING USER APPROVAL
+- Last Completed Mission: MISSION-03 + M03-HARDEN-01 (2026-11-25 / Hardened 2026-11-26, PASS)
+- Next Action: Mission 03 완료 보고서·구현 설계서·Git Diff 검토, Git 커밋/푸시 승인 여부 결정 및 Mission 04 (Engineering Loop Runtime & Mission/Task Orchestration) 착수 승인 대기
 
 ## Confirmed Direction (Approved 2026-11-25)
 
@@ -26,37 +26,41 @@
 
 - Mission 00 완료 및 승인(`92e3654`): Architecture 문서 9종(`gantry-*`), `ADR-0001`~`ADR-0006` (`ACCEPTED`), `OD-001`~`OD-005` (`APPROVED`)
 - Mission 01 완료 및 커밋/푸시(`5517914` → `origin/master`): 9개 `gantry-*` Workspace, `gantry-domain`, `gantry-storage` (`rusqlite` + `0001_initial_schema.sql` 20 tables), 공유 `gantry-app::PlatformApi`, CLI/Desktop 최소 쉘
-- **Mission 02 완료 (`PASS`, 2026-11-25 — 미커밋 워킹 트리)**:
-  - Project Registry (등록/중복 방지/목록/상세/수정/보관/재활성화/가용성 표시)
-  - Harness Core (`.gantry/` 표준 레이아웃, `toml 0.8` Manifest/Policy/Validator 파서, `serde_yaml 0.9` Skill/RefDoc 파서, 통합 검증기, 정책 약화 차단, `ChangePlannerPort` 시임)
-  - Change Governance (자연어 요청 접수, 정직한 `Manual`/`Imported`/`RollbackGenerated` 계획, 결정론적 Diff & `plan_hash`, `GrantApproval`/`DenyApproval` 해시 바인딩, TOCTOU 재검증, 실행 락, 감사/이벤트)
-  - Windows Atomic Apply & Recovery (`LocalFilesystemAdapter`, 동일 볼륨 스테이징, 바이트-정확 백업, Win32 `MoveFileExW` + 제한 백오프, 9단계 장애 주입 복구 및 `NeedsIntervention`, `CreateRollbackChangeRequest`)
-  - SQLite Migration v2 (`migrations/0002_mission_02_harness_governance.sql`, `0001` 불변 보존, v1→v2 업그레이드 테스트 통과)
-  - CLI (`project`/`harness`/`change`/`approval`) 및 Desktop GUI (`apps/desktop`: Projects, Harness Workspace, Change Governance & Audit) 구현
-  - 검증: Rust 34/34 통과, UI Vitest 2/2 통과, `fmt`/`check`/`clippy -D warnings`/`build -p gantry-cli`/`build -p gantry-desktop`/`npm run build` 전건 통과
-  - 기록: `docs/history/MISSION-02/implementation-design.md`, `docs/history/MISSION-02/final-report.md`
+- Mission 02 완료 및 커밋/푸시(`a68f2ea` → `origin/master`): Project Registry, Harness Core, Change Governance, `GrantApproval`/`DenyApproval`, Windows Atomic Apply & 9단계 복구(`REV-08`), Governed Rollback(`REV-10` Part 1), Migration v2, CLI & Desktop GUI
+- **Mission 03 완료 (`PASS`, 2026-11-25 — 미커밋 워킹 트리)**:
+  - **Graph Runtime (`gantry-graph` + `gantry-app`)**: Canonical JSON Graph Definition v1, 결정론적 SHA-256 정규화, 8단계 정적 컴파일러(비순환 검증·포트/타입 검증·Tool/Provider 참조 검증), ADR-0006 표준 7종 노드 실행, `BoundedLoopNode` 중첩/반복 상한, 제한 병렬(`max_parallelism`) 및 `ParallelJoinNode`, 제한 재시도·타임아웃·협력적 취소·멱등성 키, 불변 런 스냅샷, SHA-256 검증 체크포인트, `execution_locks` Fencing 토큰, 크래시 복구(멱등 재실행 vs 비멱등 `NeedsIntervention` 에스컬레이션)
+  - **REV-09 해결**: 부작용 없는 제한 표현식 엔진(`gantry-graph::expr`, 엄격한 타입 검사·적대적 입력 차단·길이/깊이/연산 상한) 및 예산 초과 시 종단 `Failed(BudgetExceeded)` 전이 구현·검증
+  - **REV-01 해결**: 단일 권위 `gantry_domain::ValidatorPort` ↔ `gantry_harness::AuthoritativeHarnessValidator`를 Graph `ValidatorNode`와 `gantry_loop::LoopValidatingRunner`가 공유하고 동일 입력에 동일 `report_digest`를 산출함을 검증
+  - **Tool Registry & Agent Provider Contracts**: 타입 스키마·실행 시점 최소 권한 검사·민감정보 Redaction·결정론적 안전 테스트 도구(`BuiltinToolExecutor`), 공급자 중립 `AgentProviderPort` + 오프라인 `MockAgentProvider`(실제 상용 LLM 네트워크/SDK 0건), 마스킹된 `secret_ref` 표시, Agent 제안 Tool 호출의 Application 계층 독립 승인 검증
+  - **SQLite Migration v3**: `migrations/0003_mission_03_graph_tool_provider.sql` (`0001`/`0002` 바이트 불변 보존, 실제 v2→v3 업그레이드 보존 테스트 통과)
+  - **CLI & Desktop GUI**: CLI `graph`/`tool`/`provider` 명령군, Desktop GUI `Graph Studio` 및 `Tools & Providers` 워크스페이스 + 커서 기반 이벤트 캐치업(`poll_events`)
+  - **보완(`M03-HARDEN-01`, 2026-11-26)**: 비멱등 Tool(`is_idempotent = false`)의 `max_attempts > 1` 자동 재시도를 컴파일러·런타임 양 계층에서 무조건 Fail-Closed 차단(`TOOL_NON_IDEMPOTENT_RETRY_UNSAFE`); `ToolExecutor` 종단간 중복 방지 구현 전까지 keyed retry 미지원/이월 명시
+  - **검증**: Rust **49/49** 통과(기준선 47/47 + `M03-HARDEN-01` 2건 추가), UI Vitest **4/4** 통과, `fmt`/`check`/`clippy -D warnings`/`build -p gantry-cli`/`build -p gantry-desktop`/`npm run build` 전건 통과 (`NOT PERFORMED`: 수동 데스크톱 GUI 창 시각 검증)
+  - **기록**: `docs/history/MISSION-03/implementation-design.md`, `docs/history/MISSION-03/final-report.md`
 
 ## Review Findings Traceability (`REV-01`~`REV-10`)
 
 ### 완료 항목
-- **`REV-02`** *(RESOLVED in M01+M02)*: `GrantApproval`/`DenyApproval` 단일 계약 및 CLI/GUI 매핑 완료
-- **`REV-03`** *(RESOLVED in M01)*: `graph_runs.project_id NOT NULL FK` + Nullable `task_id`
-- **`REV-04`** *(RESOLVED in M01+M02)*: 20개 정규 테이블 + `approval_requests` 전용 Nullable FK `CHECK`
-- **`REV-06`** *(RESOLVED in M01+M02)*: `Drafting` 배제 + `DirectUserCommit`/`ExplicitGate` 구분 구현·검증
-- **`REV-07`** *(RESOLVED in M01+M02)*: `execution_journal` `HarnessChange` 스코프 실사용 + 9단계 복구 + `NeedsIntervention`
-- **`REV-08`** *(RESOLVED in M02)*: Windows Create/Modify/Delete 스테이징·백업·`MoveFileExW`·백오프·역순 롤백 완료
-- **`REV-10` (Part 1)** *(RESOLVED in M02)*: `CreateRollbackChangeRequest` 및 Project/Adapter 비비밀 메타데이터 뷰 완료
+- **`REV-01`** *(RESOLVED in M03)*: 단일 권위 `ValidatorPort`(`gantry-harness::AuthoritativeHarnessValidator`)를 Graph `ValidatorNode`와 `gantry-loop::LoopValidatingRunner`가 공유(동일 입력/다이제스트 테스트 통과)
+- **`REV-02`** *(RESOLVED in M01+M02+M03)*: `GrantApproval`/`DenyApproval` 단일 계약을 ChangeRequest 및 Graph `ApprovalGateNode` 모두에서 공유·검증 완료
+- **`REV-03`** *(RESOLVED in M01+M03)*: `graph_runs.project_id NOT NULL FK` + Nullable `task_id` 유지 및 standalone Graph Studio 실행 검증
+- **`REV-04`** *(RESOLVED in M01+M02+M03)*: 20개 정규 테이블 + `approval_requests` 전용 Nullable FK `CHECK`(`change_id` 및 `node_exec_id` 실사용 검증)
+- **`REV-06`** *(RESOLVED in M01+M02)*: `Drafting` 배제 + `DirectUserCommit`/`ExplicitGate` 구분 유지
+- **`REV-07`** *(RESOLVED in M01+M02+M03)*: `execution_journal` `HarnessChange` 및 `GraphRun` 양 스코프 실사용 + 크래시 복구 + `NeedsIntervention`
+- **`REV-08`** *(RESOLVED in M02)*: Windows Create/Modify/Delete 스테이징·백업·`MoveFileExW`·백오프·역순 롤백 유지(회귀 0건)
+- **`REV-09`** *(RESOLVED in M03)*: `DecisionNode`/`BoundedLoopNode` 안전 제한 표현식 엔진 및 하드 예산 초과 시 종단 `Failed(BudgetExceeded)` 전이 구현·검증
+- **`REV-10` (Part 1)** *(RESOLVED in M02)*: `CreateRollbackChangeRequest` 및 Project/Adapter/Provider 비비밀 메타데이터 뷰 완료
 
 ### 후속 Mission 이월 항목 (보존)
-- **Mission 03 / 04**: `REV-09` (`DecisionNode` 안전 조건 표현식 및 `token_budget` 초과 전이), `REV-01` (Loop `Validating` vs `ValidatorNode` `ValidatorPort` 단일 호출 경로)
-- **Mission 05**: `REV-05` (`system:engine:singleton` 임대 키 및 Engine 자동 감지·핸드오프), `REV-10` (Part 2: OS Keychain / 전체 Provider Secret 설정 UI)
+- **Mission 04**: Engineering Loop Runtime 전체 오케스트레이션(Mission/Task 생명주기, Analysis→Completion, Retry/Evaluation 정책, Graph Runtime 및 `ValidatorPort` 통합)
+- **Mission 05**: `REV-05` (`system:engine:singleton` 임대 키 및 Local Engine Process IPC 자동 감지·핸드오프), `REV-10` (Part 2: OS Keychain / 전체 Provider Secret 설정 UI), 선택적 실상용 Provider 어댑터(별도 승인 시)
 
 ## Open Items
 
-- **Git 커밋/푸시 승인 대기**: Mission 02 산출물은 미커밋 워킹 트리 상태(사용자 승인 없이 커밋/푸시하지 않음)
-- **수동 Desktop GUI 창 시각 스모크 테스트 (권장)**: 헤드리스 세션에서 자동화 UI 테스트·빌드·Tauri 바이너리 링크까지 검증 완료; 사용자 데스크톱 세션에서 `cargo run -p gantry-desktop`으로 일회용 샘플 프로젝트 대상 시각 확인 권장
-- **유지보수 참고**: `serde_yaml 0.9` deprecation(`gantry-harness::parser` 내 캡슐화) 및 `apps/desktop/ui` devDependency(`vitest`/`jsdom`) `npm audit` 3건
+- **Git 커밋/푸시 승인 대기**: Mission 03 산출물은 미커밋 워킹 트리 상태(사용자 승인 없이 커밋/푸시하지 않음)
+- **수동 Desktop GUI 창 시각 스모크 테스트 (`NOT PERFORMED`)**: 헤드리스 에이전트 세션에서 자동화 UI 테스트(4/4)·TypeScript·Vite 프로덕션 빌드·Tauri 2 Windows 바이너리 링크까지 검증 완료; 사용자 데스크톱에서 `cargo run -p gantry-desktop` 시각 확인 권장
+- **유지보수 참고**: `serde_yaml 0.9` deprecation(`gantry-harness::parser` 내 캡슐화) 및 `apps/desktop/ui` devDependency(`vitest`/`jsdom`) `npm audit` 3건(프로덕션 번들 미포함)
 
 ## Next Approval
 
-사용자가 `docs/history/MISSION-02/final-report.md`와 `docs/history/MISSION-02/implementation-design.md`, 및 Git Diff를 검토한 뒤 Mission 02 Git 커밋/푸시 여부와 **Mission 03 (Graph Runtime & Tool/Agent Contracts)** 착수를 명시적으로 승인한다. (Mission 03은 시작하지 않는다.)
+사용자가 `docs/history/MISSION-03/final-report.md`, `docs/history/MISSION-03/implementation-design.md` 및 Git Diff를 검토한 뒤 Mission 03 Git 커밋/푸시 여부와 **Mission 04 (Engineering Loop Runtime & Mission/Task Orchestration)** 착수를 명시적으로 승인한다. (Mission 04는 시작하지 않는다.)
