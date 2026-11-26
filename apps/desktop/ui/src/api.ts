@@ -21,14 +21,25 @@ import type {
   HarnessArtifactSummary,
   HarnessOverview,
   HarnessScanResult,
+  HarnessSnapshotSummary,
   HarnessValidationResult,
+  LoopEvaluationRecord,
+  LoopStatusSummary,
+  MissionDetail,
+  MissionExecutionPolicy,
+  MissionPlanValidationResult,
+  MissionRecoveryInspection,
+  MissionSummary,
   PlanOrigin,
   PlatformInfo,
   ProjectRecord,
   ProviderProfileRecord,
   ProviderValidationResult,
   RecoveryInspection,
+  RetrySafetyInspection,
   StorageStatus,
+  TaskAttemptRecord,
+  TaskRecord,
   ToolAvailability,
   ToolRecord,
 } from './types';
@@ -56,6 +67,7 @@ export interface GantryApiClient {
   listHarnessArtifacts(projectId: string): Promise<HarnessArtifactSummary[]>;
   getHarnessArtifact(projectId: string, relativePath: string): Promise<HarnessArtifactDetail>;
   validateHarness(projectId: string): Promise<HarnessValidationResult>;
+  getHarnessSnapshot?(snapshotId: string): Promise<HarnessSnapshotSummary>;
   listHarnessChangeRequests(projectId?: string): Promise<ChangeRequestSummary[]>;
   getHarnessChangeRequest(changeId: string): Promise<ChangeRequestDetail>;
   createHarnessChangeRequest(req: {
@@ -135,6 +147,59 @@ export interface GantryApiClient {
     projectId?: string,
   ): Promise<ProviderValidationResult>;
   pollEvents?(projectId?: string, afterSeq?: number, limit?: number): Promise<EventPollResult>;
+  // Mission 04: Engineering Loop, Mission & Task Orchestration
+  createMission?(req: {
+    project_id: string;
+    snapshot_id?: string | null;
+    title: string;
+    goal: string;
+    retry_budget?: number;
+    default_validator_id?: string;
+    plan_origin?: PlanOrigin;
+    execution_policy?: MissionExecutionPolicy;
+  }): Promise<MissionSummary>;
+  listMissions?(projectId?: string): Promise<MissionSummary[]>;
+  getMission?(missionId: string): Promise<MissionDetail>;
+  validateMissionPlan?(missionId: string): Promise<MissionPlanValidationResult>;
+  startMission?(missionId: string): Promise<MissionDetail>;
+  advanceMission?(req: { mission_id: string; max_steps?: number | null }): Promise<MissionDetail>;
+  pauseMission?(missionId: string): Promise<MissionSummary>;
+  resumeMission?(missionId: string): Promise<MissionDetail>;
+  cancelMission?(missionId: string): Promise<MissionDetail>;
+  inspectMissionRecovery?(projectId?: string): Promise<MissionRecoveryInspection>;
+  recoverMission?(missionId: string): Promise<MissionDetail>;
+  createTask?(req: {
+    mission_id: string;
+    seq_no?: number | null;
+    title: string;
+    acceptance_criteria?: string;
+    max_attempts?: number;
+    validator_id?: string | null;
+    validation_payload?: Record<string, unknown>;
+    graph_relative_path?: string | null;
+    graph_inputs?: Record<string, unknown>;
+    granted_permissions?: string[];
+  }): Promise<TaskRecord>;
+  listTasks?(missionId: string): Promise<TaskRecord[]>;
+  bindTaskGraph?(req: {
+    task_id: string;
+    expected_version: number;
+    relative_path?: string | null;
+    raw_json?: string | null;
+    inputs?: Record<string, unknown>;
+    granted_permissions?: string[];
+    validator_id?: string | null;
+  }): Promise<TaskRecord>;
+  reorderTasks?(req: {
+    mission_id: string;
+    expected_mission_version: number;
+    ordered_task_ids: string[];
+  }): Promise<TaskRecord[]>;
+  listTaskAttempts?(taskId: string): Promise<TaskAttemptRecord[]>;
+  requestTaskRetry?(req: { task_id: string; rationale: string }): Promise<MissionDetail>;
+  getLoopStatus?(missionId: string): Promise<LoopStatusSummary>;
+  listLoopEvaluations?(missionId: string): Promise<LoopEvaluationRecord[]>;
+  inspectRetrySafety?(taskId: string): Promise<RetrySafetyInspection>;
   subscribeEvents(onEvent: (eventType: string) => void): Promise<() => void>;
 }
 
@@ -157,6 +222,8 @@ export const tauriApiClient: GantryApiClient = {
   getHarnessArtifact: (projectId, relativePath) =>
     invoke<HarnessArtifactDetail>('get_harness_artifact', { projectId, relativePath }),
   validateHarness: (projectId) => invoke<HarnessValidationResult>('validate_harness', { projectId }),
+  getHarnessSnapshot: (snapshotId) =>
+    invoke<HarnessSnapshotSummary>('get_harness_snapshot', { snapshotId }),
   listHarnessChangeRequests: (projectId) =>
     invoke<ChangeRequestSummary[]>('list_harness_change_requests', { projectId: projectId ?? null }),
   getHarnessChangeRequest: (changeId) =>
@@ -218,6 +285,32 @@ export const tauriApiClient: GantryApiClient = {
       afterSeq: afterSeq ?? 0,
       limit: limit ?? 100,
     }),
+  createMission: (request) => invoke<MissionSummary>('create_mission', { request }),
+  listMissions: (projectId) =>
+    invoke<MissionSummary[]>('list_missions', { projectId: projectId ?? null }),
+  getMission: (missionId) => invoke<MissionDetail>('get_mission', { missionId }),
+  validateMissionPlan: (missionId) =>
+    invoke<MissionPlanValidationResult>('validate_mission_plan', { missionId }),
+  startMission: (missionId) => invoke<MissionDetail>('start_mission', { missionId }),
+  advanceMission: (request) => invoke<MissionDetail>('advance_mission', { request }),
+  pauseMission: (missionId) => invoke<MissionSummary>('pause_mission', { missionId }),
+  resumeMission: (missionId) => invoke<MissionDetail>('resume_mission', { missionId }),
+  cancelMission: (missionId) => invoke<MissionDetail>('cancel_mission', { missionId }),
+  inspectMissionRecovery: (projectId) =>
+    invoke<MissionRecoveryInspection>('inspect_mission_recovery', {
+      projectId: projectId ?? null,
+    }),
+  recoverMission: (missionId) => invoke<MissionDetail>('recover_mission', { missionId }),
+  createTask: (request) => invoke<TaskRecord>('create_task', { request }),
+  listTasks: (missionId) => invoke<TaskRecord[]>('list_tasks', { missionId }),
+  bindTaskGraph: (request) => invoke<TaskRecord>('bind_task_graph', { request }),
+  reorderTasks: (request) => invoke<TaskRecord[]>('reorder_tasks', { request }),
+  listTaskAttempts: (taskId) => invoke<TaskAttemptRecord[]>('list_task_attempts', { taskId }),
+  requestTaskRetry: (request) => invoke<MissionDetail>('request_task_retry', { request }),
+  getLoopStatus: (missionId) => invoke<LoopStatusSummary>('get_loop_status', { missionId }),
+  listLoopEvaluations: (missionId) =>
+    invoke<LoopEvaluationRecord[]>('list_loop_evaluations', { missionId }),
+  inspectRetrySafety: (taskId) => invoke<RetrySafetyInspection>('inspect_retry_safety', { taskId }),
   subscribeEvents: async (onEvent) => {
     try {
       const unlisten = await listen<{ event_type: string }>('gantry://event', (ev) => {

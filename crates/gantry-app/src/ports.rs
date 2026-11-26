@@ -1,15 +1,17 @@
 use gantry_domain::{
     ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ChangeItemId, ChangeOperationKind,
-    ChangeRequestId, ChangeRequestStatus, CheckpointId, GraphRunId, GraphRunStatus,
-    HarnessSnapshotId, ItemApplyState, NodeExecutionId, NodeExecutionStatus, PlanOrigin, ProjectId,
-    ProjectStatus, ScanId, SideEffectClass, ToolInvocationId, UtcTimestamp, ValidationReportId,
-    ValidationStatus,
+    ChangeRequestId, ChangeRequestStatus, CheckpointId, EvaluationId, EvaluationVerdict,
+    GraphRunId, GraphRunStatus, HarnessSnapshotId, ItemApplyState, MissionId, MissionStatus,
+    NodeExecutionId, NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus, ScanId,
+    SideEffectClass, TaskAttemptId, TaskId, TaskStatus, ToolInvocationId, UtcTimestamp,
+    ValidationReportId, ValidationStatus,
 };
 use gantry_graph::{
     AgentProviderProfile, GraphNodeType, GraphRunUsage, ProviderAvailability, ToolAvailability,
     ToolDefinition,
 };
 use gantry_harness::{ClassifiedArtifact, HarnessSourceFile};
+use gantry_loop::RetrySafetyDecision;
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
@@ -21,6 +23,9 @@ use crate::error::AppResult;
 use crate::graph_dto::{
     CheckpointRecord, EventEnvelope, GraphNodeExecutionRecord, GraphRunSummary,
     ToolInvocationRecord,
+};
+use crate::loop_dto::{
+    LoopEvaluationRecord, MissionSummary, RunValidationReportRecord, TaskAttemptRecord, TaskRecord,
 };
 
 /// Platform metadata returned by `GetPlatformInfo`.
@@ -575,6 +580,77 @@ pub trait StoragePort: Send + Sync {
         availability: ProviderAvailability,
         now_utc: &str,
     ) -> AppResult<(AgentProviderProfile, String, String)>;
+
+    // ========================================================================
+    // Mission 04: Engineering Loop, Tasks, Attempts & Evaluations
+    // ========================================================================
+    fn insert_mission(&self, row: &NewMissionRow) -> AppResult<MissionSummary>;
+    fn get_mission(&self, mission_id: &MissionId) -> AppResult<Option<MissionSummary>>;
+    fn list_missions(&self, project_id: Option<&ProjectId>) -> AppResult<Vec<MissionSummary>>;
+    #[allow(clippy::too_many_arguments)]
+    fn update_mission_metadata(
+        &self,
+        mission_id: &MissionId,
+        expected_version: u32,
+        title: Option<&str>,
+        goal: Option<&str>,
+        retry_budget: Option<u32>,
+        default_validator_id: Option<&str>,
+        execution_policy_json: Option<&str>,
+        now_utc: &str,
+    ) -> AppResult<MissionSummary>;
+    fn update_mission_runtime_state(&self, patch: &MissionStatePatch) -> AppResult<MissionSummary>;
+
+    fn insert_task(&self, row: &NewTaskRow) -> AppResult<TaskRecord>;
+    fn get_task(&self, task_id: &TaskId) -> AppResult<Option<TaskRecord>>;
+    fn list_tasks_for_mission(&self, mission_id: &MissionId) -> AppResult<Vec<TaskRecord>>;
+    #[allow(clippy::too_many_arguments)]
+    fn update_task_metadata(
+        &self,
+        task_id: &TaskId,
+        expected_version: u32,
+        title: Option<&str>,
+        acceptance_criteria: Option<&str>,
+        max_attempts: Option<u32>,
+        validator_id: Option<&str>,
+        validation_payload_json: Option<&str>,
+        now_utc: &str,
+    ) -> AppResult<TaskRecord>;
+    fn bind_task_graph_row(&self, row: &BindTaskGraphRow) -> AppResult<TaskRecord>;
+    fn reorder_mission_tasks(
+        &self,
+        mission_id: &MissionId,
+        expected_mission_version: u32,
+        ordered_task_ids: &[TaskId],
+        now_utc: &str,
+    ) -> AppResult<Vec<TaskRecord>>;
+    fn update_task_runtime_state(&self, patch: &TaskStatePatch) -> AppResult<TaskRecord>;
+
+    fn insert_task_attempt(&self, row: &NewTaskAttemptRow) -> AppResult<TaskAttemptRecord>;
+    fn update_task_attempt(&self, patch: &TaskAttemptPatch) -> AppResult<TaskAttemptRecord>;
+    fn list_task_attempts_for_mission(
+        &self,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<TaskAttemptRecord>>;
+    fn list_task_attempts_for_task(&self, task_id: &TaskId) -> AppResult<Vec<TaskAttemptRecord>>;
+
+    fn insert_loop_evaluation(&self, row: &NewLoopEvaluationRow)
+        -> AppResult<LoopEvaluationRecord>;
+    fn list_loop_evaluations(&self, mission_id: &MissionId)
+        -> AppResult<Vec<LoopEvaluationRecord>>;
+    fn list_run_validation_reports_for_run(
+        &self,
+        run_id: &GraphRunId,
+    ) -> AppResult<Vec<RunValidationReportRecord>>;
+    fn list_run_validation_reports_for_mission(
+        &self,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<RunValidationReportRecord>>;
+    fn list_graph_runs_for_mission(
+        &self,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<GraphRunSummary>>;
+    fn list_orphan_graph_runs_for_task(&self, task_id: &TaskId) -> AppResult<Vec<GraphRunSummary>>;
 }
 
 // ============================================================================
@@ -719,4 +795,159 @@ impl GraphFaultHook for NoopGraphFaultHook {
     fn check(&self, _point: GraphFaultPoint, _node_id: &str) -> AppResult<()> {
         Ok(())
     }
+}
+
+#[cfg(feature = "test-fault-injection")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopFaultPoint {
+    AfterGraphRunBeforeInsertTaskAttempt,
+}
+
+#[cfg(feature = "test-fault-injection")]
+pub trait LoopFaultHook: Send + Sync {
+    fn check(&self, point: LoopFaultPoint) -> AppResult<()>;
+}
+
+// ============================================================================
+// Mission 04 Storage Row & Patch Types
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct NewMissionRow {
+    pub mission_id: MissionId,
+    pub project_id: ProjectId,
+    pub snapshot_id: HarnessSnapshotId,
+    pub title: String,
+    pub goal: String,
+    pub retry_budget: u32,
+    pub default_validator_id: String,
+    pub plan_origin: PlanOrigin,
+    pub execution_policy_json: String,
+    pub created_by: String,
+    pub idempotency_key: Option<String>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MissionStatePatch {
+    pub mission_id: MissionId,
+    pub expected_version: Option<u32>,
+    pub status: MissionStatus,
+    pub plan_hash: Option<Option<String>>,
+    pub plan_frozen_at: Option<Option<String>>,
+    pub retries_used: Option<u32>,
+    pub active_task_id: Option<Option<TaskId>>,
+    pub pause_requested: Option<bool>,
+    pub paused_from_status: Option<Option<MissionStatus>>,
+    pub blocked_reason: Option<Option<String>>,
+    pub last_error_code: Option<Option<String>>,
+    pub last_error_message: Option<Option<String>>,
+    pub fencing_token: Option<i64>,
+    pub started_at: Option<Option<String>>,
+    pub completed_at: Option<Option<String>>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTaskRow {
+    pub task_id: TaskId,
+    pub mission_id: MissionId,
+    pub seq_no: u32,
+    pub title: String,
+    pub acceptance_criteria: String,
+    pub assigned_graph_ref: Option<String>,
+    pub max_attempts: u32,
+    pub validator_id: String,
+    pub validation_payload_json: String,
+    pub graph_path: Option<String>,
+    pub graph_id: Option<String>,
+    pub graph_version: Option<String>,
+    pub graph_definition_digest: Option<String>,
+    pub graph_inputs_json: String,
+    pub granted_permissions_json: String,
+    pub idempotency_key: Option<String>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BindTaskGraphRow {
+    pub task_id: TaskId,
+    pub expected_version: u32,
+    pub assigned_graph_ref: String,
+    pub graph_path: Option<String>,
+    pub graph_id: String,
+    pub graph_version: String,
+    pub graph_definition_digest: String,
+    pub graph_inputs_json: String,
+    pub granted_permissions_json: String,
+    pub validator_id: Option<String>,
+    pub validation_payload_json: Option<String>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskStatePatch {
+    pub task_id: TaskId,
+    pub status: TaskStatus,
+    pub attempt_count: Option<u32>,
+    pub latest_run_id: Option<Option<GraphRunId>>,
+    pub latest_evaluation_id: Option<Option<EvaluationId>>,
+    pub latest_validation_report_id: Option<Option<ValidationReportId>>,
+    pub blocked_reason: Option<Option<String>>,
+    pub last_error_code: Option<Option<String>>,
+    pub last_error_message: Option<Option<String>>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTaskAttemptRow {
+    pub attempt_id: TaskAttemptId,
+    pub mission_id: MissionId,
+    pub task_id: TaskId,
+    pub attempt_no: u32,
+    pub run_id: GraphRunId,
+    pub status: String,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskAttemptPatch {
+    pub attempt_id: TaskAttemptId,
+    pub status: String,
+    pub is_active: Option<bool>,
+    pub validation_report_id: Option<Option<ValidationReportId>>,
+    pub validation_status: Option<Option<ValidationStatus>>,
+    pub validation_digest: Option<Option<String>>,
+    pub evaluation_id: Option<Option<EvaluationId>>,
+    pub retry_safety_decision: Option<Option<RetrySafetyDecision>>,
+    pub retry_safety_reason: Option<Option<String>>,
+    pub retry_safety_evidence_json: Option<Option<String>>,
+    pub error_code: Option<Option<String>>,
+    pub error_message: Option<Option<String>>,
+    pub finished_at: Option<Option<String>>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewLoopEvaluationRow {
+    pub evaluation_id: EvaluationId,
+    pub mission_id: MissionId,
+    pub task_id: Option<TaskId>,
+    pub attempt_no: u32,
+    pub verdict: EvaluationVerdict,
+    pub summary: String,
+    pub evidence_json: String,
+    pub evaluated_at: String,
+    pub run_id: Option<GraphRunId>,
+    pub attempt_id: Option<TaskAttemptId>,
+    pub validation_report_id: Option<ValidationReportId>,
+    pub validation_status: Option<ValidationStatus>,
+    pub validation_digest: Option<String>,
+    pub retry_safety_decision: RetrySafetyDecision,
+    pub retry_allowed: bool,
+    pub retry_reason: String,
+    pub reason_code: String,
+    pub stage: String,
+    pub next_mission_status: MissionStatus,
+    pub next_task_status: TaskStatus,
 }

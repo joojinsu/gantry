@@ -1,22 +1,24 @@
 use chrono::Duration;
 use gantry_app::{
     AppError, AppResult, ApprovalDecisionRecord, ApprovalRequestRecord, AuditEventRecord,
-    ChangeItemRecord, ChangeRequestSummary, CheckpointRecord, CommitScanPayload, EventEnvelope,
-    ExecutionLockInfo, GraphNodeExecutionRecord, GraphRunSnapshotRow, GraphRunSummary,
-    HarnessArtifactSummary, HarnessSnapshotSummary, HarnessValidationResult,
-    IdempotencyCheckOutcome, JournalEntryRecord, NewApprovalRequestRow, NewAuditEventRow,
-    NewChangeRequestRow, NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow,
-    NewGraphRunRow, NewNodeApprovalRequestRow, NewNodeExecutionRow, NewProjectRow,
-    NewRunValidationReportRow, NewToolInvocationRow, ProjectRecord, ReplacePlanPayload,
-    StoragePort, StorageStatus, ToolInvocationRecord,
+    BindTaskGraphRow, ChangeItemRecord, ChangeRequestSummary, CheckpointRecord, CommitScanPayload,
+    EventEnvelope, ExecutionLockInfo, GraphNodeExecutionRecord, GraphRunSnapshotRow,
+    GraphRunSummary, HarnessArtifactSummary, HarnessSnapshotSummary, HarnessValidationResult,
+    IdempotencyCheckOutcome, JournalEntryRecord, LoopEvaluationRecord, MissionStatePatch,
+    MissionSummary, NewApprovalRequestRow, NewAuditEventRow, NewChangeRequestRow,
+    NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow, NewGraphRunRow,
+    NewLoopEvaluationRow, NewMissionRow, NewNodeApprovalRequestRow, NewNodeExecutionRow,
+    NewProjectRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow, NewToolInvocationRow,
+    ProjectRecord, ReplacePlanPayload, RunValidationReportRecord, StoragePort, StorageStatus,
+    TaskAttemptPatch, TaskAttemptRecord, TaskRecord, TaskStatePatch, ToolInvocationRecord,
 };
 use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
     ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId, ChangeRequestStatus,
     CorrelationId, ExpectedFileState, GraphRunId, GraphRunStatus, HarnessArtifactId,
-    HarnessDiagnostic, HarnessSnapshotId, ItemApplyState, NodeExecutionId, NodeExecutionStatus,
-    PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel, ScanId, UtcTimestamp,
-    ValidationReportId, ValidationStatus,
+    HarnessDiagnostic, HarnessSnapshotId, ItemApplyState, MissionId, NodeExecutionId,
+    NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel, ScanId, TaskId,
+    UtcTimestamp, ValidationReportId, ValidationStatus,
 };
 use gantry_graph::{
     AgentProviderProfile, GraphRunUsage, ProviderAvailability, ToolAvailability, ToolDefinition,
@@ -1535,6 +1537,161 @@ impl StoragePort for SqliteStorage {
         now_utc: &str,
     ) -> AppResult<(AgentProviderProfile, String, String)> {
         self.set_provider_availability_impl(profile_id, project_id, availability, now_utc)
+    }
+
+    fn insert_mission(&self, row: &NewMissionRow) -> AppResult<MissionSummary> {
+        self.insert_mission_impl(row)
+    }
+
+    fn get_mission(&self, mission_id: &MissionId) -> AppResult<Option<MissionSummary>> {
+        self.get_mission_impl(mission_id)
+    }
+
+    fn list_missions(&self, project_id: Option<&ProjectId>) -> AppResult<Vec<MissionSummary>> {
+        self.list_missions_impl(project_id)
+    }
+
+    fn update_mission_metadata(
+        &self,
+        mission_id: &MissionId,
+        expected_version: u32,
+        title: Option<&str>,
+        goal: Option<&str>,
+        retry_budget: Option<u32>,
+        default_validator_id: Option<&str>,
+        execution_policy_json: Option<&str>,
+        now_utc: &str,
+    ) -> AppResult<MissionSummary> {
+        self.update_mission_metadata_impl(
+            mission_id,
+            expected_version,
+            title,
+            goal,
+            retry_budget,
+            default_validator_id,
+            execution_policy_json,
+            now_utc,
+        )
+    }
+
+    fn update_mission_runtime_state(&self, patch: &MissionStatePatch) -> AppResult<MissionSummary> {
+        self.update_mission_runtime_state_impl(patch)
+    }
+
+    fn insert_task(&self, row: &NewTaskRow) -> AppResult<TaskRecord> {
+        self.insert_task_impl(row)
+    }
+
+    fn get_task(&self, task_id: &TaskId) -> AppResult<Option<TaskRecord>> {
+        self.get_task_impl(task_id)
+    }
+
+    fn list_tasks_for_mission(&self, mission_id: &MissionId) -> AppResult<Vec<TaskRecord>> {
+        self.list_tasks_for_mission_impl(mission_id)
+    }
+
+    fn update_task_metadata(
+        &self,
+        task_id: &TaskId,
+        expected_version: u32,
+        title: Option<&str>,
+        acceptance_criteria: Option<&str>,
+        max_attempts: Option<u32>,
+        validator_id: Option<&str>,
+        validation_payload_json: Option<&str>,
+        now_utc: &str,
+    ) -> AppResult<TaskRecord> {
+        self.update_task_metadata_impl(
+            task_id,
+            expected_version,
+            title,
+            acceptance_criteria,
+            max_attempts,
+            validator_id,
+            validation_payload_json,
+            now_utc,
+        )
+    }
+
+    fn bind_task_graph_row(&self, row: &BindTaskGraphRow) -> AppResult<TaskRecord> {
+        self.bind_task_graph_row_impl(row)
+    }
+
+    fn reorder_mission_tasks(
+        &self,
+        mission_id: &MissionId,
+        expected_mission_version: u32,
+        ordered_task_ids: &[TaskId],
+        now_utc: &str,
+    ) -> AppResult<Vec<TaskRecord>> {
+        self.reorder_mission_tasks_impl(
+            mission_id,
+            expected_mission_version,
+            ordered_task_ids,
+            now_utc,
+        )
+    }
+
+    fn update_task_runtime_state(&self, patch: &TaskStatePatch) -> AppResult<TaskRecord> {
+        self.update_task_runtime_state_impl(patch)
+    }
+
+    fn insert_task_attempt(&self, row: &NewTaskAttemptRow) -> AppResult<TaskAttemptRecord> {
+        self.insert_task_attempt_impl(row)
+    }
+
+    fn update_task_attempt(&self, patch: &TaskAttemptPatch) -> AppResult<TaskAttemptRecord> {
+        self.update_task_attempt_impl(patch)
+    }
+
+    fn list_task_attempts_for_mission(
+        &self,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<TaskAttemptRecord>> {
+        self.list_task_attempts_for_mission_impl(mission_id)
+    }
+
+    fn list_task_attempts_for_task(&self, task_id: &TaskId) -> AppResult<Vec<TaskAttemptRecord>> {
+        self.list_task_attempts_for_task_impl(task_id)
+    }
+
+    fn insert_loop_evaluation(
+        &self,
+        row: &NewLoopEvaluationRow,
+    ) -> AppResult<LoopEvaluationRecord> {
+        self.insert_loop_evaluation_impl(row)
+    }
+
+    fn list_loop_evaluations(
+        &self,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<LoopEvaluationRecord>> {
+        self.list_loop_evaluations_impl(mission_id)
+    }
+
+    fn list_run_validation_reports_for_run(
+        &self,
+        run_id: &GraphRunId,
+    ) -> AppResult<Vec<RunValidationReportRecord>> {
+        self.list_run_validation_reports_for_run_impl(run_id)
+    }
+
+    fn list_run_validation_reports_for_mission(
+        &self,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<RunValidationReportRecord>> {
+        self.list_run_validation_reports_for_mission_impl(mission_id)
+    }
+
+    fn list_graph_runs_for_mission(
+        &self,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<GraphRunSummary>> {
+        self.list_graph_runs_for_mission_impl(mission_id)
+    }
+
+    fn list_orphan_graph_runs_for_task(&self, task_id: &TaskId) -> AppResult<Vec<GraphRunSummary>> {
+        self.list_orphan_graph_runs_for_task_impl(task_id)
     }
 }
 

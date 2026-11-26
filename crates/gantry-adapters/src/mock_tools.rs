@@ -269,15 +269,21 @@ impl ToolExecutorPort for BuiltinToolExecutor {
                     .get("fail_times")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as u32;
-                let key = format!(
-                    "{}:{}",
-                    request.run_id,
-                    request
-                        .input
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .unwrap_or("default")
-                );
+                let key = if let Some(scope_key) =
+                    request.input.get("scope_key").and_then(Value::as_str)
+                {
+                    format!("scope:{scope_key}")
+                } else {
+                    format!(
+                        "{}:{}",
+                        request.run_id,
+                        request
+                            .input
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default")
+                    )
+                };
                 let attempt = {
                     let mut map = self.flaky_counters.lock().expect("flaky mutex");
                     let entry = map.entry(key).or_insert(0);

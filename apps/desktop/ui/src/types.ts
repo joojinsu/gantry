@@ -625,3 +625,221 @@ export interface EventPollResult {
   events: EventEnvelope[];
   resync_required: boolean;
 }
+
+// ============================================================================
+// Mission 04: Engineering Loop, Missions, Tasks, Attempts & Retry Safety
+// ============================================================================
+
+export type MissionStatus =
+  | 'Requested'
+  | 'Analyzing'
+  | 'Planning'
+  | 'Executing'
+  | 'Validating'
+  | 'Evaluating'
+  | 'Retrying'
+  | 'Blocked'
+  | 'Paused'
+  | 'Completed'
+  | 'Failed'
+  | 'Cancelled';
+
+export type TaskStatus =
+  | 'Pending'
+  | 'Queued'
+  | 'Running'
+  | 'Validating'
+  | 'Retrying'
+  | 'Blocked'
+  | 'Completed'
+  | 'Failed'
+  | 'Cancelled';
+
+export type EvaluationVerdict =
+  | 'Pass'
+  | 'RetryableFailure'
+  | 'EscalationRequired'
+  | 'TerminalFailure';
+
+export type RetrySafetyDecision = 'SafeToRetry' | 'RequiresIntervention' | 'NotRetryable';
+
+export interface MissionExecutionPolicy {
+  stop_on_first_failure: boolean;
+  skip_duplicate_same_validator: boolean;
+}
+
+export interface MissionSummary {
+  mission_id: string;
+  project_id: string;
+  snapshot_id: string;
+  title: string;
+  goal: string;
+  status: MissionStatus;
+  retry_budget: number;
+  retries_used: number;
+  version: number;
+  plan_origin: PlanOrigin;
+  plan_hash: string | null;
+  plan_frozen_at: string | null;
+  default_validator_id: string;
+  execution_policy: MissionExecutionPolicy;
+  active_task_id: string | null;
+  pause_requested: boolean;
+  paused_from_status: MissionStatus | null;
+  blocked_reason: string | null;
+  last_error_code: string | null;
+  last_error_message: string | null;
+  fencing_token: number;
+  created_by: string;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskRecord {
+  task_id: string;
+  mission_id: string;
+  seq_no: number;
+  title: string;
+  acceptance_criteria: string;
+  assigned_graph_ref: string | null;
+  graph_path: string | null;
+  graph_id: string | null;
+  graph_version: string | null;
+  graph_definition_digest: string | null;
+  graph_inputs: Record<string, unknown>;
+  granted_permissions: string[];
+  validator_id: string;
+  validation_payload: Record<string, unknown>;
+  status: TaskStatus;
+  attempt_count: number;
+  max_attempts: number;
+  latest_run_id: string | null;
+  latest_evaluation_id: string | null;
+  latest_validation_report_id: string | null;
+  blocked_reason: string | null;
+  last_error_code: string | null;
+  last_error_message: string | null;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskAttemptRecord {
+  attempt_id: string;
+  mission_id: string;
+  task_id: string;
+  attempt_no: number;
+  run_id: string;
+  status: string;
+  is_active: boolean;
+  validation_report_id: string | null;
+  validation_status: ValidationStatus | null;
+  validation_digest: string | null;
+  evaluation_id: string | null;
+  retry_safety_decision: RetrySafetyDecision | null;
+  retry_safety_reason: string | null;
+  retry_safety_evidence: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export interface LoopEvaluationRecord {
+  evaluation_id: string;
+  mission_id: string;
+  task_id: string | null;
+  attempt_no: number;
+  verdict: EvaluationVerdict;
+  summary: string;
+  evidence: Record<string, unknown>;
+  evaluated_at: string;
+  run_id: string | null;
+  attempt_id: string | null;
+  validation_report_id: string | null;
+  validation_status: ValidationStatus | null;
+  validation_digest: string | null;
+  retry_safety_decision: RetrySafetyDecision;
+  retry_allowed: boolean;
+  retry_reason: string;
+  reason_code: string;
+  stage: string;
+  next_mission_status: MissionStatus;
+  next_task_status: TaskStatus;
+}
+
+export interface RunValidationReportRecord {
+  report_id: string;
+  project_id: string;
+  run_id: string;
+  validator_id: string;
+  status: ValidationStatus;
+  diagnostics: HarnessDiagnostic[];
+  report_digest: string;
+  created_at: string;
+}
+
+export interface RetrySafetyAssessment {
+  decision: RetrySafetyDecision;
+  reason_code: string;
+  reason: string;
+  non_idempotent_effect_observed: boolean;
+  incomplete_non_idempotent_intent_observed: boolean;
+}
+
+export interface RetrySafetyInspection {
+  task_id: string;
+  mission_id: string;
+  latest_attempt_no: number | null;
+  latest_run_id: string | null;
+  remaining_task_attempts: number;
+  remaining_mission_retry_budget: number;
+  assessment: RetrySafetyAssessment;
+}
+
+export interface MissionPlanValidationResult {
+  mission_id: string;
+  status: ValidationStatus;
+  plan_hash: string;
+  ordered_task_ids: string[];
+  diagnostics: HarnessDiagnostic[];
+}
+
+export interface LoopStatusSummary {
+  mission: MissionSummary;
+  tasks: TaskRecord[];
+  active_task: TaskRecord | null;
+  latest_attempt: TaskAttemptRecord | null;
+  latest_evaluation: LoopEvaluationRecord | null;
+  latest_graph_run: GraphRunSummary | null;
+  latest_retry_safety: RetrySafetyInspection | null;
+}
+
+export interface MissionRecoveryCandidate {
+  mission_id: string;
+  project_id: string;
+  status: MissionStatus;
+  active_task_id: string | null;
+  active_run_id: string | null;
+  active_run_status: GraphRunStatus | null;
+  classification: string;
+  reason: string;
+}
+
+export interface MissionRecoveryInspection {
+  candidates: MissionRecoveryCandidate[];
+}
+
+export interface MissionDetail {
+  mission: MissionSummary;
+  tasks: TaskRecord[];
+  attempts: TaskAttemptRecord[];
+  evaluations: LoopEvaluationRecord[];
+  graph_runs: GraphRunSummary[];
+  validation_reports: RunValidationReportRecord[];
+  audit_events: AuditEventRecord[];
+  recent_events: EventEnvelope[];
+}

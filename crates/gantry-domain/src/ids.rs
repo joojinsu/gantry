@@ -110,6 +110,8 @@ define_typed_id!(ChangeItemId, "cit", "ChangeItemId");
 define_typed_id!(ValidationReportId, "val", "ValidationReportId");
 define_typed_id!(MissionId, "msn", "MissionId");
 define_typed_id!(TaskId, "tsk", "TaskId");
+define_typed_id!(TaskAttemptId, "att", "TaskAttemptId");
+define_typed_id!(EvaluationId, "evl", "EvaluationId");
 define_typed_id!(GraphDefinitionId, "grp", "GraphDefinitionId");
 define_typed_id!(GraphRunId, "run", "GraphRunId");
 define_typed_id!(NodeExecutionId, "nex", "NodeExecutionId");

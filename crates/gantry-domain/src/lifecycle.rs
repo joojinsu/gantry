@@ -40,19 +40,95 @@ pub enum MissionStatus {
 }
 
 impl MissionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "Requested",
+            Self::Analyzing => "Analyzing",
+            Self::Planning => "Planning",
+            Self::Executing => "Executing",
+            Self::Validating => "Validating",
+            Self::Evaluating => "Evaluating",
+            Self::Retrying => "Retrying",
+            Self::Blocked => "Blocked",
+            Self::Paused => "Paused",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Requested" => Some(Self::Requested),
+            "Analyzing" => Some(Self::Analyzing),
+            "Planning" => Some(Self::Planning),
+            "Executing" => Some(Self::Executing),
+            "Validating" => Some(Self::Validating),
+            "Evaluating" => Some(Self::Evaluating),
+            "Retrying" => Some(Self::Retrying),
+            "Blocked" => Some(Self::Blocked),
+            "Paused" => Some(Self::Paused),
+            "Completed" => Some(Self::Completed),
+            "Failed" => Some(Self::Failed),
+            "Cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn is_resumable(self) -> bool {
+        matches!(
+            self,
+            Self::Requested
+                | Self::Analyzing
+                | Self::Planning
+                | Self::Executing
+                | Self::Validating
+                | Self::Evaluating
+                | Self::Retrying
+                | Self::Blocked
+                | Self::Paused
+        )
+    }
+
     pub fn can_transition_to(self, next: Self) -> bool {
         use MissionStatus::*;
         matches!(
             (self, next),
-            (Requested, Analyzing)
-                | (Analyzing, Planning | Paused | Cancelled)
-                | (Planning, Executing | Paused | Cancelled)
-                | (Executing, Validating | Paused | Cancelled)
-                | (Validating, Evaluating | Cancelled)
-                | (Evaluating, Completed | Retrying | Blocked | Failed)
-                | (Retrying, Planning | Executing)
-                | (Blocked, Planning | Cancelled)
-                | (Paused, Executing | Cancelled)
+            (Requested, Analyzing | Cancelled)
+                | (Analyzing, Planning | Blocked | Paused | Failed | Cancelled)
+                | (Planning, Executing | Blocked | Paused | Failed | Cancelled)
+                | (
+                    Executing,
+                    Validating | Evaluating | Blocked | Paused | Failed | Cancelled
+                )
+                | (
+                    Validating,
+                    Evaluating | Blocked | Paused | Failed | Cancelled
+                )
+                | (
+                    Evaluating,
+                    Executing | Completed | Retrying | Blocked | Paused | Failed | Cancelled
+                )
+                | (
+                    Retrying,
+                    Planning | Executing | Blocked | Paused | Failed | Cancelled
+                )
+                | (Blocked, Planning | Executing | Paused | Failed | Cancelled)
+                | (
+                    Paused,
+                    Analyzing
+                        | Planning
+                        | Executing
+                        | Validating
+                        | Evaluating
+                        | Retrying
+                        | Blocked
+                        | Cancelled
+                )
         )
     }
 
@@ -83,19 +159,59 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Validating => "Validating",
+            Self::Retrying => "Retrying",
+            Self::Blocked => "Blocked",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Pending" => Some(Self::Pending),
+            "Queued" => Some(Self::Queued),
+            "Running" => Some(Self::Running),
+            "Validating" => Some(Self::Validating),
+            "Retrying" => Some(Self::Retrying),
+            "Blocked" => Some(Self::Blocked),
+            "Completed" => Some(Self::Completed),
+            "Failed" => Some(Self::Failed),
+            "Cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn is_resumable(self) -> bool {
+        !self.is_terminal()
+    }
+
     pub fn can_transition_to(self, next: Self) -> bool {
         use TaskStatus::*;
         matches!(
             (self, next),
             (Pending, Queued | Cancelled)
-                | (Queued, Running | Cancelled)
-                | (Running, Validating | Blocked | Failed | Cancelled)
+                | (Queued, Running | Blocked | Failed | Cancelled)
+                | (
+                    Running,
+                    Validating | Retrying | Blocked | Failed | Cancelled
+                )
                 | (
                     Validating,
                     Completed | Retrying | Blocked | Failed | Cancelled
                 )
-                | (Retrying, Queued | Running | Cancelled)
-                | (Blocked, Queued | Cancelled)
+                | (Retrying, Queued | Running | Blocked | Failed | Cancelled)
+                | (Blocked, Queued | Running | Failed | Cancelled)
         )
     }
 
@@ -364,6 +480,34 @@ mod tests {
             .is_err());
         assert!(MissionStatus::Requested
             .transition_to(MissionStatus::Completed)
+            .is_err());
+
+        // F04-03: Explicit task retry from Paused resumes through Retrying -> Executing.
+        let paused_retry = MissionStatus::Executing
+            .transition_to(MissionStatus::Paused)
+            .and_then(|s| s.transition_to(MissionStatus::Retrying))
+            .and_then(|s| s.transition_to(MissionStatus::Executing))
+            .expect("Paused -> Retrying -> Executing allowed");
+        assert_eq!(paused_retry, MissionStatus::Executing);
+
+        // Negative: Paused cannot bypass execution/completion gates; terminal states remain locked.
+        assert!(MissionStatus::Paused
+            .transition_to(MissionStatus::Requested)
+            .is_err());
+        assert!(MissionStatus::Paused
+            .transition_to(MissionStatus::Completed)
+            .is_err());
+        assert!(MissionStatus::Paused
+            .transition_to(MissionStatus::Failed)
+            .is_err());
+        assert!(MissionStatus::Completed
+            .transition_to(MissionStatus::Retrying)
+            .is_err());
+        assert!(MissionStatus::Failed
+            .transition_to(MissionStatus::Retrying)
+            .is_err());
+        assert!(MissionStatus::Cancelled
+            .transition_to(MissionStatus::Retrying)
             .is_err());
     }
 

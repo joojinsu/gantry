@@ -5,19 +5,23 @@ use gantry_adapters::{
     BuiltinToolExecutor, LocalFilesystemAdapter, LocalPathsAdapter, MockAgentProvider,
 };
 use gantry_app::{
-    AppError, AppResult, ApplyStatusSummary, ApprovalRequestRecord, AuditEventRecord,
-    ChangePlanDiff, ChangeRequestDetail, ChangeRequestSummary, CreateChangeRequestInput,
-    CreateRollbackRequestInput, DenyApprovalCommand, EventPollResult, GrantApprovalCommand,
+    AdvanceMissionInput, AppError, AppResult, ApplyStatusSummary, ApprovalRequestRecord,
+    AuditEventRecord, BindTaskGraphInput, ChangePlanDiff, ChangeRequestDetail,
+    ChangeRequestSummary, CreateChangeRequestInput, CreateMissionInput, CreateRollbackRequestInput,
+    CreateTaskInput, DenyApprovalCommand, EventPollResult, GrantApprovalCommand,
     GraphDefinitionDetail, GraphDefinitionSummary, GraphRecoveryInspection, GraphRunDetail,
     GraphRunSummary, GraphValidationResult, HarnessArtifactDetail, HarnessArtifactSummary,
     HarnessOverview, HarnessScanResult, HarnessSnapshotSummary, HarnessValidationResult,
-    PlatformApi, PlatformApp, PlatformInfo, ProjectRecord, ProviderProfileRecord,
-    ProviderValidationResult, RecoveryInspection, RegisterProjectRequest,
-    RegisterProviderProfileInput, RegisterToolInput, RequestContext, ResumeGraphRunInput,
-    SetChangePlanInput, SetToolAvailabilityInput, StartGraphRunInput, StorageStatus, ToolRecord,
-    ToolValidationResult, UpdateProjectMetadataRequest, ValidateGraphInput,
+    LoopEvaluationRecord, LoopStatusSummary, MissionDetail, MissionPlanValidationResult,
+    MissionRecoveryInspection, MissionSummary, PlatformApi, PlatformApp, PlatformInfo,
+    ProjectRecord, ProviderProfileRecord, ProviderValidationResult, RecoveryInspection,
+    RegisterProjectRequest, RegisterProviderProfileInput, RegisterToolInput, ReorderTasksInput,
+    RequestContext, RequestTaskRetryInput, ResumeGraphRunInput, RetrySafetyInspection,
+    SetChangePlanInput, SetToolAvailabilityInput, StartGraphRunInput, StorageStatus,
+    TaskAttemptRecord, TaskRecord, ToolRecord, ToolValidationResult, UpdateMissionInput,
+    UpdateProjectMetadataRequest, UpdateTaskInput, ValidateGraphInput,
 };
-use gantry_domain::{ChangeRequestId, GraphRunId, HarnessSnapshotId, ProjectId};
+use gantry_domain::{ChangeRequestId, GraphRunId, HarnessSnapshotId, MissionId, ProjectId, TaskId};
 use gantry_storage::{DatabaseConfig, SqliteStorage};
 use tauri::{AppHandle, Emitter, State};
 
@@ -656,6 +660,289 @@ fn poll_events(
     )
 }
 
+// Engineering Loop, Mission & Task Tauri commands (Mission 04)
+#[tauri::command]
+fn create_mission(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: CreateMissionInput,
+) -> Result<MissionSummary, AppError> {
+    let rec = state
+        .api
+        .create_mission(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "MissionCreated",
+        serde_json::json!({ "mission_id": rec.mission_id }),
+    );
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_missions(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+) -> Result<Vec<MissionSummary>, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .list_missions(&DesktopAppState::gui_ctx(), pid.as_ref())
+}
+
+#[tauri::command]
+fn get_mission(
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<MissionDetail, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    state.api.get_mission(&DesktopAppState::gui_ctx(), &mid)
+}
+
+#[tauri::command]
+fn update_mission(
+    state: State<'_, DesktopAppState>,
+    request: UpdateMissionInput,
+) -> Result<MissionSummary, AppError> {
+    state
+        .api
+        .update_mission(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn validate_mission_plan(
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<MissionPlanValidationResult, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    state
+        .api
+        .validate_mission_plan(&DesktopAppState::gui_ctx(), &mid)
+}
+
+#[tauri::command]
+fn start_mission(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<MissionDetail, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    let detail = state.api.start_mission(&DesktopAppState::gui_ctx(), &mid)?;
+    emit_ui_event(
+        &app,
+        "MissionStarted",
+        serde_json::json!({ "mission_id": detail.mission.mission_id }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn advance_mission(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: AdvanceMissionInput,
+) -> Result<MissionDetail, AppError> {
+    let detail = state
+        .api
+        .advance_mission(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "MissionAdvanced",
+        serde_json::json!({ "mission_id": detail.mission.mission_id }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn pause_mission(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<MissionSummary, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    let rec = state.api.pause_mission(&DesktopAppState::gui_ctx(), &mid)?;
+    emit_ui_event(
+        &app,
+        "MissionPaused",
+        serde_json::json!({ "mission_id": rec.mission_id }),
+    );
+    Ok(rec)
+}
+
+#[tauri::command]
+fn resume_mission(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<MissionDetail, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    let detail = state
+        .api
+        .resume_mission(&DesktopAppState::gui_ctx(), &mid)?;
+    emit_ui_event(
+        &app,
+        "MissionResumed",
+        serde_json::json!({ "mission_id": detail.mission.mission_id }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn cancel_mission(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<MissionDetail, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    let detail = state
+        .api
+        .cancel_mission(&DesktopAppState::gui_ctx(), &mid)?;
+    emit_ui_event(
+        &app,
+        "MissionCancelled",
+        serde_json::json!({ "mission_id": detail.mission.mission_id }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn inspect_mission_recovery(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+) -> Result<MissionRecoveryInspection, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    state
+        .api
+        .inspect_mission_recovery(&DesktopAppState::gui_ctx(), pid.as_ref())
+}
+
+#[tauri::command]
+fn recover_mission(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<MissionDetail, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    let detail = state
+        .api
+        .recover_mission(&DesktopAppState::gui_ctx(), &mid)?;
+    emit_ui_event(
+        &app,
+        "MissionRecovered",
+        serde_json::json!({ "mission_id": detail.mission.mission_id }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn create_task(
+    state: State<'_, DesktopAppState>,
+    request: CreateTaskInput,
+) -> Result<TaskRecord, AppError> {
+    state.api.create_task(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn list_tasks(
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<Vec<TaskRecord>, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    state.api.list_tasks(&DesktopAppState::gui_ctx(), &mid)
+}
+
+#[tauri::command]
+fn get_task(state: State<'_, DesktopAppState>, task_id: String) -> Result<TaskRecord, AppError> {
+    let tid = TaskId::parse(task_id)?;
+    state.api.get_task(&DesktopAppState::gui_ctx(), &tid)
+}
+
+#[tauri::command]
+fn update_task(
+    state: State<'_, DesktopAppState>,
+    request: UpdateTaskInput,
+) -> Result<TaskRecord, AppError> {
+    state.api.update_task(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn reorder_tasks(
+    state: State<'_, DesktopAppState>,
+    request: ReorderTasksInput,
+) -> Result<Vec<TaskRecord>, AppError> {
+    state
+        .api
+        .reorder_tasks(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn bind_task_graph(
+    state: State<'_, DesktopAppState>,
+    request: BindTaskGraphInput,
+) -> Result<TaskRecord, AppError> {
+    state
+        .api
+        .bind_task_graph(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn list_task_attempts(
+    state: State<'_, DesktopAppState>,
+    task_id: String,
+) -> Result<Vec<TaskAttemptRecord>, AppError> {
+    let tid = TaskId::parse(task_id)?;
+    state
+        .api
+        .list_task_attempts(&DesktopAppState::gui_ctx(), &tid)
+}
+
+#[tauri::command]
+fn request_task_retry(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: RequestTaskRetryInput,
+) -> Result<MissionDetail, AppError> {
+    let detail = state
+        .api
+        .request_task_retry(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "TaskRetried",
+        serde_json::json!({ "mission_id": detail.mission.mission_id }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn get_loop_status(
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<LoopStatusSummary, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    state.api.get_loop_status(&DesktopAppState::gui_ctx(), &mid)
+}
+
+#[tauri::command]
+fn list_loop_evaluations(
+    state: State<'_, DesktopAppState>,
+    mission_id: String,
+) -> Result<Vec<LoopEvaluationRecord>, AppError> {
+    let mid = MissionId::parse(mission_id)?;
+    state
+        .api
+        .list_loop_evaluations(&DesktopAppState::gui_ctx(), &mid)
+}
+
+#[tauri::command]
+fn inspect_retry_safety(
+    state: State<'_, DesktopAppState>,
+    task_id: String,
+) -> Result<RetrySafetyInspection, AppError> {
+    let tid = TaskId::parse(task_id)?;
+    state
+        .api
+        .inspect_retry_safety(&DesktopAppState::gui_ctx(), &tid)
+}
+
 pub fn run() {
     let app_state = DesktopAppState::initialize(None)
         .expect("failed to initialize Gantry desktop application state");
@@ -711,6 +998,29 @@ pub fn run() {
             register_provider_profile,
             validate_provider_profile,
             poll_events,
+            create_mission,
+            list_missions,
+            get_mission,
+            update_mission,
+            validate_mission_plan,
+            start_mission,
+            advance_mission,
+            pause_mission,
+            resume_mission,
+            cancel_mission,
+            inspect_mission_recovery,
+            recover_mission,
+            create_task,
+            list_tasks,
+            get_task,
+            update_task,
+            reorder_tasks,
+            bind_task_graph,
+            list_task_attempts,
+            request_task_retry,
+            get_loop_status,
+            list_loop_evaluations,
+            inspect_retry_safety,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gantry desktop application");
@@ -745,9 +1055,9 @@ mod tests {
         assert_eq!(status.journal_mode, "wal");
         assert!(status.foreign_keys_enabled);
         assert_eq!(status.canonical_tables_present, 20);
-        assert_eq!(status.applied_migrations.len(), 3);
+        assert_eq!(status.applied_migrations.len(), 4);
 
-        // Verify Mission 02 Project Registry + Harness Scan work through DesktopAppState.
+        // Verify Mission 02 Project Registry + Harness Scan + Mission 04 Loop work through DesktopAppState.
         let ctx = RequestContext::for_gui("desktop-test");
         let proj = state
             .api
@@ -766,5 +1076,27 @@ mod tests {
             .scan_project_harness(&ctx, &proj.project_id)
             .expect("scan via desktop");
         assert_eq!(scan.artifact_count, 1);
+
+        let mission = state
+            .api
+            .create_mission(
+                &ctx,
+                gantry_app::CreateMissionInput {
+                    project_id: proj.project_id.clone(),
+                    snapshot_id: scan.snapshot_id,
+                    title: "Desktop Loop Check".into(),
+                    goal: "Verify desktop thin API".into(),
+                    retry_budget: 1,
+                    default_validator_id: "harness_bundle".into(),
+                    plan_origin: gantry_domain::PlanOrigin::Manual,
+                    execution_policy: gantry_app::MissionExecutionPolicy::default(),
+                },
+            )
+            .expect("create mission via desktop");
+        let loop_st = state
+            .api
+            .get_loop_status(&ctx, &mission.mission_id)
+            .expect("loop status via desktop");
+        assert_eq!(loop_st.mission.mission_id, mission.mission_id);
     }
 }

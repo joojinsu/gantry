@@ -588,6 +588,305 @@ function createMockClient(): GantryApiClient {
       valid: true,
       diagnostics: [],
     })),
+    createMission: vi.fn(async (req) => ({
+      mission_id: 'msn_demo_1',
+      project_id: req.project_id,
+      snapshot_id: req.snapshot_id ?? 'hsn_1',
+      title: req.title,
+      goal: req.goal,
+      status: 'Requested' as const,
+      retry_budget: req.retry_budget ?? 1,
+      retries_used: 0,
+      version: 1,
+      plan_origin: req.plan_origin ?? ('Manual' as const),
+      plan_hash: null,
+      plan_frozen_at: null,
+      default_validator_id: req.default_validator_id ?? 'harness_bundle',
+      execution_policy: { stop_on_first_failure: true, skip_duplicate_same_validator: true },
+      active_task_id: null,
+      pause_requested: false,
+      paused_from_status: null,
+      blocked_reason: null,
+      last_error_code: null,
+      last_error_message: null,
+      fencing_token: 0,
+      created_by: 'gui_user',
+      started_at: null,
+      completed_at: null,
+      created_at: '2026-11-26T00:00:00.000Z',
+      updated_at: '2026-11-26T00:00:00.000Z',
+    })),
+    listMissions: vi.fn(async () => [
+      {
+        mission_id: 'msn_demo_1',
+        project_id: 'prj_demo',
+        snapshot_id: 'hsn_1',
+        title: 'Loop Hardening Mission',
+        goal: 'Verify approval gate & retry safety',
+        status: 'Blocked' as const,
+        retry_budget: 2,
+        retries_used: 0,
+        version: 2,
+        plan_origin: 'Manual' as const,
+        plan_hash: 'sha256:missionplan1',
+        plan_frozen_at: '2026-11-26T00:00:00.000Z',
+        default_validator_id: 'harness_bundle',
+        execution_policy: { stop_on_first_failure: true, skip_duplicate_same_validator: true },
+        active_task_id: 'tsk_1',
+        pause_requested: false,
+        paused_from_status: null,
+        blocked_reason: 'Non-idempotent effect already executed',
+        last_error_code: 'INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED',
+        last_error_message: 'Requires intervention',
+        fencing_token: 1,
+        created_by: 'gui_user',
+        started_at: '2026-11-26T00:00:00.000Z',
+        completed_at: null,
+        created_at: '2026-11-26T00:00:00.000Z',
+        updated_at: '2026-11-26T00:00:00.000Z',
+      },
+    ]),
+    getMission: vi.fn(async () => ({
+      mission: {
+        mission_id: 'msn_demo_1',
+        project_id: 'prj_demo',
+        snapshot_id: 'hsn_1',
+        title: 'Loop Hardening Mission',
+        goal: 'Verify approval gate & retry safety',
+        status: 'Blocked' as const,
+        retry_budget: 2,
+        retries_used: 0,
+        version: 2,
+        plan_origin: 'Manual' as const,
+        plan_hash: 'sha256:missionplan1',
+        plan_frozen_at: '2026-11-26T00:00:00.000Z',
+        default_validator_id: 'harness_bundle',
+        execution_policy: { stop_on_first_failure: true, skip_duplicate_same_validator: true },
+        active_task_id: 'tsk_1',
+        pause_requested: false,
+        paused_from_status: null,
+        blocked_reason: 'Non-idempotent effect already executed',
+        last_error_code: 'INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED',
+        last_error_message: 'Requires intervention',
+        fencing_token: 1,
+        created_by: 'gui_user',
+        started_at: '2026-11-26T00:00:00.000Z',
+        completed_at: null,
+        created_at: '2026-11-26T00:00:00.000Z',
+        updated_at: '2026-11-26T00:00:00.000Z',
+      },
+      tasks: [
+        {
+          task_id: 'tsk_1',
+          mission_id: 'msn_demo_1',
+          seq_no: 1,
+          title: 'Write & Validate Task',
+          acceptance_criteria: 'Must pass safely',
+          assigned_graph_ref: 'demo-graph@1.0.0',
+          graph_path: '.gantry/graphs/demo.json',
+          graph_id: 'demo-graph',
+          graph_version: '1.0.0',
+          graph_definition_digest: 'sha256:g1',
+          graph_inputs: {},
+          granted_permissions: ['workspace:write'],
+          validator_id: 'harness_bundle',
+          validation_payload: {},
+          status: 'Blocked' as const,
+          attempt_count: 1,
+          max_attempts: 2,
+          latest_run_id: 'run_loop_1',
+          latest_evaluation_id: 'evl_1',
+          latest_validation_report_id: 'val_r1',
+          blocked_reason: 'Requires intervention',
+          last_error_code: 'INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED',
+          last_error_message: 'Blind whole-Task replay forbidden',
+          version: 2,
+          created_at: '2026-11-26T00:00:00.000Z',
+          updated_at: '2026-11-26T00:00:00.000Z',
+        },
+      ],
+      attempts: [
+        {
+          attempt_id: 'att_1',
+          mission_id: 'msn_demo_1',
+          task_id: 'tsk_1',
+          attempt_no: 1,
+          run_id: 'run_loop_1',
+          status: 'Blocked',
+          is_active: false,
+          validation_report_id: 'val_r1',
+          validation_status: 'Fail' as const,
+          validation_digest: 'sha256:vr1',
+          evaluation_id: 'evl_1',
+          retry_safety_decision: 'RequiresIntervention' as const,
+          retry_safety_reason: 'Non-idempotent Tool already executed',
+          retry_safety_evidence: {},
+          error_code: 'INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED',
+          error_message: 'Requires intervention',
+          started_at: '2026-11-26T00:00:00.000Z',
+          finished_at: '2026-11-26T00:00:01.000Z',
+          updated_at: '2026-11-26T00:00:01.000Z',
+        },
+      ],
+      evaluations: [
+        {
+          evaluation_id: 'evl_1',
+          mission_id: 'msn_demo_1',
+          task_id: 'tsk_1',
+          attempt_no: 1,
+          verdict: 'EscalationRequired' as const,
+          summary: 'Non-idempotent effect already executed',
+          evidence: {},
+          evaluated_at: '2026-11-26T00:00:01.000Z',
+          run_id: 'run_loop_1',
+          attempt_id: 'att_1',
+          validation_report_id: 'val_r1',
+          validation_status: 'Fail' as const,
+          validation_digest: 'sha256:vr1',
+          retry_safety_decision: 'RequiresIntervention' as const,
+          retry_allowed: false,
+          retry_reason: 'Blind whole-Task replay is forbidden',
+          reason_code: 'INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED',
+          stage: 'Evaluating',
+          next_mission_status: 'Blocked' as const,
+          next_task_status: 'Blocked' as const,
+        },
+      ],
+      graph_runs: [],
+      validation_reports: [
+        {
+          report_id: 'val_r1',
+          project_id: 'prj_demo',
+          run_id: 'run_loop_1',
+          validator_id: 'harness_bundle',
+          status: 'Fail' as const,
+          diagnostics: [],
+          report_digest: 'sha256:vr1digest',
+          created_at: '2026-11-26T00:00:01.000Z',
+        },
+      ],
+      audit_events: [],
+      recent_events: [],
+    })),
+    getLoopStatus: vi.fn(async () => ({
+      mission: {
+        mission_id: 'msn_demo_1',
+        project_id: 'prj_demo',
+        snapshot_id: 'hsn_1',
+        title: 'Loop Hardening Mission',
+        goal: 'Verify approval gate & retry safety',
+        status: 'Blocked' as const,
+        retry_budget: 2,
+        retries_used: 0,
+        version: 2,
+        plan_origin: 'Manual' as const,
+        plan_hash: 'sha256:missionplan1',
+        plan_frozen_at: '2026-11-26T00:00:00.000Z',
+        default_validator_id: 'harness_bundle',
+        execution_policy: { stop_on_first_failure: true, skip_duplicate_same_validator: true },
+        active_task_id: 'tsk_1',
+        pause_requested: false,
+        paused_from_status: null,
+        blocked_reason: 'Non-idempotent effect already executed',
+        last_error_code: 'INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED',
+        last_error_message: 'Requires intervention',
+        fencing_token: 1,
+        created_by: 'gui_user',
+        started_at: '2026-11-26T00:00:00.000Z',
+        completed_at: null,
+        created_at: '2026-11-26T00:00:00.000Z',
+        updated_at: '2026-11-26T00:00:00.000Z',
+      },
+      tasks: [],
+      active_task: null,
+      latest_attempt: null,
+      latest_evaluation: null,
+      latest_graph_run: {
+        run_id: 'run_loop_1',
+        project_id: 'prj_demo',
+        task_id: 'tsk_1',
+        graph_id: 'demo-graph',
+        graph_version: '1.0.0',
+        definition_digest: 'sha256:g1',
+        compiled_plan_hash: 'sha256:c1',
+        compiler_version: '0.1.0',
+        status: 'WaitingApproval' as const,
+        current_seq: 1,
+        error_code: null,
+        error_message: null,
+        intervention_reason: null,
+        usage: { total_tokens: 0, total_steps: 1, elapsed_ms: 1, total_loop_iterations: 0, peak_parallelism: 1 },
+        created_at: '2026-11-26T00:00:00.000Z',
+        updated_at: '2026-11-26T00:00:00.000Z',
+      },
+      latest_retry_safety: {
+        task_id: 'tsk_1',
+        mission_id: 'msn_demo_1',
+        latest_attempt_no: 1,
+        latest_run_id: 'run_loop_1',
+        remaining_task_attempts: 1,
+        remaining_mission_retry_budget: 2,
+        assessment: {
+          decision: 'RequiresIntervention' as const,
+          reason_code: 'INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED',
+          reason: 'Non-idempotent Tool already executed; blind replay forbidden',
+          non_idempotent_effect_observed: true,
+          incomplete_non_idempotent_intent_observed: false,
+        },
+      },
+    })),
+    inspectMissionRecovery: vi.fn(async () => ({
+      candidates: [
+        {
+          mission_id: 'msn_demo_1',
+          project_id: 'prj_demo',
+          status: 'Blocked' as const,
+          active_task_id: 'tsk_1',
+          active_run_id: 'run_loop_1',
+          active_run_status: 'WaitingApproval' as const,
+          classification: 'NeedsIntervention',
+          reason: 'Operator inspection required',
+        },
+      ],
+    })),
+    validateMissionPlan: vi.fn(async (missionId: string) => ({
+      mission_id: missionId,
+      status: 'Pass' as const,
+      plan_hash: 'sha256:planok',
+      ordered_task_ids: ['tsk_1'],
+      diagnostics: [],
+    })),
+    pauseMission: vi.fn(async (missionId: string) => ({
+      mission_id: missionId,
+      project_id: 'prj_demo',
+      snapshot_id: 'hsn_1',
+      title: 'Loop Hardening Mission',
+      goal: '',
+      status: 'Paused' as const,
+      retry_budget: 2,
+      retries_used: 0,
+      version: 3,
+      plan_origin: 'Manual' as const,
+      plan_hash: 'sha256:missionplan1',
+      plan_frozen_at: '2026-11-26T00:00:00.000Z',
+      default_validator_id: 'harness_bundle',
+      execution_policy: { stop_on_first_failure: true, skip_duplicate_same_validator: true },
+      active_task_id: 'tsk_1',
+      pause_requested: false,
+      paused_from_status: 'Blocked' as const,
+      blocked_reason: null,
+      last_error_code: null,
+      last_error_message: null,
+      fencing_token: 1,
+      created_by: 'gui_user',
+      started_at: '2026-11-26T00:00:00.000Z',
+      completed_at: null,
+      created_at: '2026-11-26T00:00:00.000Z',
+      updated_at: '2026-11-26T00:00:02.000Z',
+    })),
+    resumeMission: vi.fn(async () => ({}) as never),
+    cancelMission: vi.fn(async () => ({}) as never),
+    recoverMission: vi.fn(async () => ({}) as never),
     subscribeEvents: vi.fn(async () => () => {}),
   };
 }
@@ -698,5 +997,49 @@ describe('Mission 03 Graph Studio, Run Monitor & Tool/Provider Catalog', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Validate Configuration' }));
     await waitFor(() => expect(screen.getByText(/Validation Status: VALID/)).toBeInTheDocument());
+  });
+});
+
+describe('Mission 04 Engineering Loop Workspace', () => {
+  it('displays Mission dashboard, Wait/Intervention badges, disables unsafe retry, pauses/cancels, and catches up event cursor', async () => {
+    const client = createMockClient();
+    render(<App client={client} />);
+
+    await waitFor(() => expect(screen.getByText('Demo Repo')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('tab', { name: /Engineering Loop/i }));
+
+    await waitFor(() =>
+      expect(screen.getByText('Loop Hardening Mission')).toBeInTheDocument(),
+    );
+    // Distinct WaitingApproval & RetrySafety RequiresIntervention visibility
+    expect(screen.getAllByText('WaitingApproval').length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.getAllByText(/INTERVENTION_NON_IDEMPOTENT_EFFECT_ALREADY_OCCURRED/).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // Explicit Retry Task button MUST be disabled when RetrySafety != SafeToRetry!
+    const retryBtn = screen.getByRole('button', { name: 'Explicit Retry Task' });
+    expect(retryBtn).toBeDisabled();
+
+    // Pause, Validate Plan, and Cancel Confirmation flow
+    fireEvent.click(screen.getByRole('button', { name: 'Validate Plan' }));
+    await waitFor(() => expect(client.validateMissionPlan).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pause Mission' }));
+    await waitFor(() => expect(client.pauseMission).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel Mission' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Cancel Mission' }));
+    await waitFor(() => expect(client.cancelMission).toHaveBeenCalledTimes(1));
+
+    // Create Mission form
+    fireEvent.change(screen.getByPlaceholderText('Implement bounded Loop feature'), {
+      target: { value: 'New Loop Mission' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Mission' }));
+    await waitFor(() => expect(client.createMission).toHaveBeenCalledTimes(1));
+
+    // Event cursor catch-up polled events
+    expect(client.pollEvents).toHaveBeenCalled();
   });
 });

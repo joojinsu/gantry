@@ -10,10 +10,12 @@ gantry-app.workspace = true
 gantry-domain.workspace = true
 gantry-graph.workspace = true
 gantry-harness.workspace = true
+gantry-loop.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 gantry-adapters.workspace = true
+gantry-app = { path = "../gantry-app", features = ["test-fault-injection"] }
 tempfile.workspace = true

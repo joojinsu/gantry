@@ -8,15 +8,17 @@ use gantry_adapters::{
     BuiltinToolExecutor, LocalFilesystemAdapter, LocalPathsAdapter, MockAgentProvider,
 };
 use gantry_app::{
-    AppError, AppResult, ChangePlanOperationInput, CreateChangeRequestInput,
-    CreateRollbackRequestInput, DenyApprovalCommand, GrantApprovalCommand, PlatformApi,
-    PlatformApp, RegisterProjectRequest, RegisterToolInput, RequestContext, ResumeGraphRunInput,
-    SetChangePlanInput, SetToolAvailabilityInput, StartGraphRunInput, ToolAvailability,
-    UpdateProjectMetadataRequest, ValidateGraphInput,
+    AdvanceMissionInput, AppError, AppResult, BindTaskGraphInput, ChangePlanOperationInput,
+    CreateChangeRequestInput, CreateMissionInput, CreateRollbackRequestInput, CreateTaskInput,
+    DenyApprovalCommand, GrantApprovalCommand, MissionExecutionPolicy, PlatformApi, PlatformApp,
+    RegisterProjectRequest, RegisterToolInput, ReorderTasksInput, RequestContext,
+    RequestTaskRetryInput, ResumeGraphRunInput, SetChangePlanInput, SetToolAvailabilityInput,
+    StartGraphRunInput, ToolAvailability, UpdateProjectMetadataRequest, UpdateTaskInput,
+    ValidateGraphInput,
 };
 use gantry_domain::{
     ApprovalMode, ApprovalRequestId, ChangeOperationKind, ChangeOrigin, ChangeRequestId,
-    GraphRunId, HarnessSnapshotId, PlanOrigin, ProjectId,
+    GraphRunId, HarnessSnapshotId, MissionId, PlanOrigin, ProjectId, TaskId,
 };
 use gantry_storage::{DatabaseConfig, SqliteStorage};
 
@@ -24,7 +26,7 @@ use gantry_storage::{DatabaseConfig, SqliteStorage};
 #[command(
     name = "gantry",
     version,
-    about = "Gantry Engineering Platform CLI (Project Registry, Harness Core, Change Governance, Graph Runtime, Tool Registry & Provider Contracts)"
+    about = "Gantry Engineering Platform CLI (Project Registry, Harness Core, Change Governance, Graph Runtime, Tool Registry, Provider Contracts & Engineering Loop)"
 )]
 struct Cli {
     /// Optional path to the SQLite runtime database (defaults to platform local DB path).
@@ -34,6 +36,10 @@ struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Optional idempotency key for safe retry of mutating commands.
+    #[arg(long, global = true, value_name = "KEY")]
+    idempotency_key: Option<String>,
 
     #[command(subcommand)]
     command: TopCommand,
@@ -85,6 +91,21 @@ enum TopCommand {
     Provider {
         #[command(subcommand)]
         action: ProviderSubcommand,
+    },
+    /// Create, validate, start, pause, resume, cancel, inspect, and recover Engineering Loop Missions (Mission 04).
+    Mission {
+        #[command(subcommand)]
+        action: MissionSubcommand,
+    },
+    /// Define, update, reorder, bind graphs to, inspect attempts of, and explicitly retry Mission Tasks.
+    Task {
+        #[command(subcommand)]
+        action: TaskSubcommand,
+    },
+    /// Inspect Engineering Loop phase, advance execution, view evaluations, and check retry safety.
+    Loop {
+        #[command(subcommand)]
+        action: LoopSubcommand,
     },
 }
 
@@ -387,6 +408,146 @@ enum ProviderSubcommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum MissionSubcommand {
+    /// Create a Mission pinned to an active project and Harness snapshot.
+    Create {
+        project_id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        goal: String,
+        #[arg(long)]
+        snapshot_id: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        retry_budget: u32,
+        #[arg(long, default_value = "harness_bundle")]
+        validator_id: String,
+        #[arg(long, value_enum, default_value_t = CliPlanOrigin::Manual)]
+        plan_origin: CliPlanOrigin,
+    },
+    /// List Missions (optionally filtered by project).
+    List {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Show detailed Mission, Tasks, Attempts, Evaluations, and Events.
+    Show { mission_id: String },
+    /// Validate a Mission plan and check Graph bindings before start.
+    Validate { mission_id: String },
+    /// Start Mission analysis, plan freeze, and sequential Task execution.
+    Start { mission_id: String },
+    /// Cooperatively pause an active Mission.
+    Pause { mission_id: String },
+    /// Resume a paused or blocked Mission (verifies explicit approvals first).
+    Resume { mission_id: String },
+    /// Cancel a Mission and propagate cancellation to active GraphRuns.
+    Cancel { mission_id: String },
+    /// Show live Loop status summary for a Mission.
+    Status { mission_id: String },
+    /// Show full Mission execution history, attempts, evaluations, and audit events.
+    History { mission_id: String },
+    /// Inspect non-terminal Missions requiring recovery or intervention.
+    Recovery {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Recover a Mission and its active GraphRun from durable state.
+    Recover { mission_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskSubcommand {
+    /// Create an ordered Task within a Mission.
+    Create {
+        mission_id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        acceptance_criteria: String,
+        #[arg(long)]
+        seq_no: Option<u32>,
+        #[arg(long, default_value_t = 1)]
+        max_attempts: u32,
+        #[arg(long)]
+        validator_id: Option<String>,
+        #[arg(long, default_value = "{}")]
+        validation_payload: String,
+        #[arg(long)]
+        graph: Option<String>,
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        #[arg(long = "grant")]
+        permissions: Vec<String>,
+    },
+    /// List Tasks belonging to a Mission.
+    List { mission_id: String },
+    /// Show a single Task.
+    Show { task_id: String },
+    /// Update editable Task fields before Mission start.
+    Update {
+        task_id: String,
+        #[arg(long)]
+        expected_version: u32,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        acceptance_criteria: Option<String>,
+        #[arg(long)]
+        max_attempts: Option<u32>,
+        #[arg(long)]
+        validator_id: Option<String>,
+    },
+    /// Reorder Tasks strictly before Mission start.
+    Reorder {
+        mission_id: String,
+        #[arg(long)]
+        expected_mission_version: u32,
+        #[arg(long = "task-id", required = true)]
+        ordered_task_ids: Vec<String>,
+    },
+    /// Bind and statically validate a Graph Definition for a Task.
+    BindGraph {
+        task_id: String,
+        #[arg(long)]
+        expected_version: u32,
+        #[arg(long)]
+        graph: String,
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        #[arg(long = "grant")]
+        permissions: Vec<String>,
+        #[arg(long)]
+        validator_id: Option<String>,
+        #[arg(long)]
+        validation_payload: Option<String>,
+    },
+    /// List historical attempts for a Task.
+    Attempts { task_id: String },
+    /// Request an explicit bounded retry if retry-safety is SafeToRetry.
+    Retry {
+        task_id: String,
+        #[arg(long, default_value = "Manual safe retry requested via CLI")]
+        rationale: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LoopSubcommand {
+    /// Inspect Loop coordinator phase and active Task state.
+    Status { mission_id: String },
+    /// Advance a non-blocked active Mission by bounded steps.
+    Advance {
+        mission_id: String,
+        #[arg(long)]
+        max_steps: Option<u32>,
+    },
+    /// List deterministic Loop evaluations for a Mission.
+    Evaluations { mission_id: String },
+    /// Inspect fail-closed RetrySafetyAssessment for a Task.
+    RetrySafety { task_id: String },
+}
+
 fn compose_app(db_override: Option<PathBuf>) -> AppResult<PlatformApp> {
     let db_path = LocalPathsAdapter::resolve_database_path(db_override)?;
     let storage = SqliteStorage::open_and_migrate(DatabaseConfig::for_path(db_path))?;
@@ -412,7 +573,8 @@ fn to_json<T: serde::Serialize>(val: &T) -> String {
 
 fn run(cli: Cli) -> AppResult<String> {
     let app = compose_app(cli.db)?;
-    let ctx = RequestContext::for_cli("gantry-cli");
+    let mut ctx = RequestContext::for_cli("gantry-cli");
+    ctx.idempotency_key = cli.idempotency_key.clone();
 
     match cli.command {
         TopCommand::Platform {
@@ -1535,6 +1697,505 @@ fn run(cli: Cli) -> AppResult<String> {
                         res.profile_id,
                         res.valid,
                         res.diagnostics.len()
+                    ))
+                }
+            }
+        },
+        TopCommand::Mission { action } => match action {
+            MissionSubcommand::Create {
+                project_id,
+                title,
+                goal,
+                snapshot_id,
+                retry_budget,
+                validator_id,
+                plan_origin,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let sid = snapshot_id.map(HarnessSnapshotId::parse).transpose()?;
+                let created = app.create_mission(
+                    &ctx,
+                    CreateMissionInput {
+                        project_id: pid,
+                        snapshot_id: sid,
+                        title,
+                        goal,
+                        retry_budget,
+                        default_validator_id: validator_id,
+                        plan_origin: match plan_origin {
+                            CliPlanOrigin::Manual => PlanOrigin::Manual,
+                            CliPlanOrigin::Imported => PlanOrigin::Imported,
+                        },
+                        execution_policy: MissionExecutionPolicy::default(),
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&created))
+                } else {
+                    Ok(format!(
+                        "Created Mission {} (status={:?}, snapshot={}, budget={})",
+                        created.mission_id,
+                        created.status,
+                        created.snapshot_id,
+                        created.retry_budget
+                    ))
+                }
+            }
+            MissionSubcommand::List { project_id } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let list = app.list_missions(&ctx, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|m| {
+                            format!(
+                                "{} | {} | {:?} | retries={}/{} | snapshot={}",
+                                m.mission_id,
+                                m.title,
+                                m.status,
+                                m.retries_used,
+                                m.retry_budget,
+                                m.snapshot_id
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            MissionSubcommand::Show { mission_id } | MissionSubcommand::History { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let detail = app.get_mission(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Mission: {} ({})\nStatus: {:?} (v{})\nSnapshot: {}\nTasks: {} | Attempts: {} | Evaluations: {} | GraphRuns: {}",
+                        detail.mission.mission_id,
+                        detail.mission.title,
+                        detail.mission.status,
+                        detail.mission.version,
+                        detail.mission.snapshot_id,
+                        detail.tasks.len(),
+                        detail.attempts.len(),
+                        detail.evaluations.len(),
+                        detail.graph_runs.len()
+                    ))
+                }
+            }
+            MissionSubcommand::Validate { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let res = app.validate_mission_plan(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&res))
+                } else {
+                    Ok(format!(
+                        "Mission Plan {}: {:?} (hash={}, tasks={}, diags={})",
+                        res.mission_id,
+                        res.status,
+                        res.plan_hash,
+                        res.ordered_task_ids.len(),
+                        res.diagnostics.len()
+                    ))
+                }
+            }
+            MissionSubcommand::Start { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let detail = app.start_mission(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Started Mission {} -> {:?} (tasks={}, attempts={}, evals={})",
+                        detail.mission.mission_id,
+                        detail.mission.status,
+                        detail.tasks.len(),
+                        detail.attempts.len(),
+                        detail.evaluations.len()
+                    ))
+                }
+            }
+            MissionSubcommand::Pause { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let m = app.pause_mission(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&m))
+                } else {
+                    Ok(format!(
+                        "Mission {} -> {:?} (pause_requested={})",
+                        m.mission_id, m.status, m.pause_requested
+                    ))
+                }
+            }
+            MissionSubcommand::Resume { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let detail = app.resume_mission(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Resumed Mission {} -> {:?}",
+                        detail.mission.mission_id, detail.mission.status
+                    ))
+                }
+            }
+            MissionSubcommand::Cancel { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let detail = app.cancel_mission(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Cancelled Mission {} -> {:?}",
+                        detail.mission.mission_id, detail.mission.status
+                    ))
+                }
+            }
+            MissionSubcommand::Status { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let st = app.get_loop_status(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&st))
+                } else {
+                    Ok(format!(
+                        "Mission {} | {:?} | tasks={} | active={:?}",
+                        st.mission.mission_id,
+                        st.mission.status,
+                        st.tasks.len(),
+                        st.active_task.as_ref().map(|t| t.task_id.as_str())
+                    ))
+                }
+            }
+            MissionSubcommand::Recovery { project_id } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let insp = app.inspect_mission_recovery(&ctx, pid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&insp))
+                } else {
+                    Ok(format!(
+                        "Mission Recovery Inspection: {} candidate(s)",
+                        insp.candidates.len()
+                    ))
+                }
+            }
+            MissionSubcommand::Recover { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let detail = app.recover_mission(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Recovered Mission {} -> {:?}",
+                        detail.mission.mission_id, detail.mission.status
+                    ))
+                }
+            }
+        },
+        TopCommand::Task { action } => match action {
+            TaskSubcommand::Create {
+                mission_id,
+                title,
+                acceptance_criteria,
+                seq_no,
+                max_attempts,
+                validator_id,
+                validation_payload,
+                graph,
+                inputs,
+                permissions,
+            } => {
+                let mid = MissionId::parse(mission_id)?;
+                let parsed_inputs: serde_json::Value =
+                    serde_json::from_str(&inputs).map_err(|e| AppError::ValidationFailed {
+                        message: format!("invalid --inputs JSON: {e}"),
+                        diagnostics: vec![],
+                    })?;
+                let parsed_payload: serde_json::Value = serde_json::from_str(&validation_payload)
+                    .map_err(|e| {
+                    AppError::ValidationFailed {
+                        message: format!("invalid --validation-payload JSON: {e}"),
+                        diagnostics: vec![],
+                    }
+                })?;
+                let t = app.create_task(
+                    &ctx,
+                    CreateTaskInput {
+                        mission_id: mid,
+                        seq_no,
+                        title,
+                        acceptance_criteria,
+                        max_attempts,
+                        validator_id,
+                        validation_payload: parsed_payload,
+                        graph_relative_path: graph,
+                        graph_inputs: parsed_inputs,
+                        granted_permissions: permissions,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&t))
+                } else {
+                    Ok(format!(
+                        "Created Task {} (seq={}, status={:?}, graph={:?})",
+                        t.task_id, t.seq_no, t.status, t.assigned_graph_ref
+                    ))
+                }
+            }
+            TaskSubcommand::List { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let list = app.list_tasks(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "#{} {} | {} | {:?} | att={}/{} | graph={}",
+                                t.seq_no,
+                                t.task_id,
+                                t.title,
+                                t.status,
+                                t.attempt_count,
+                                t.max_attempts,
+                                t.assigned_graph_ref.as_deref().unwrap_or("UNBOUND")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            TaskSubcommand::Show { task_id } => {
+                let tid = TaskId::parse(task_id)?;
+                let t = app.get_task(&ctx, &tid)?;
+                if cli.json {
+                    Ok(to_json(&t))
+                } else {
+                    Ok(format!(
+                        "Task {} (#{} {})\nStatus: {:?}\nGraph: {}\nAttempts: {}/{}",
+                        t.task_id,
+                        t.seq_no,
+                        t.title,
+                        t.status,
+                        t.assigned_graph_ref.as_deref().unwrap_or("UNBOUND"),
+                        t.attempt_count,
+                        t.max_attempts
+                    ))
+                }
+            }
+            TaskSubcommand::Update {
+                task_id,
+                expected_version,
+                title,
+                acceptance_criteria,
+                max_attempts,
+                validator_id,
+            } => {
+                let tid = TaskId::parse(task_id)?;
+                let updated = app.update_task(
+                    &ctx,
+                    UpdateTaskInput {
+                        task_id: tid,
+                        expected_version,
+                        title,
+                        acceptance_criteria,
+                        max_attempts,
+                        validator_id,
+                        validation_payload: None,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&updated))
+                } else {
+                    Ok(format!(
+                        "Updated Task {} (v{})",
+                        updated.task_id, updated.version
+                    ))
+                }
+            }
+            TaskSubcommand::Reorder {
+                mission_id,
+                expected_mission_version,
+                ordered_task_ids,
+            } => {
+                let mid = MissionId::parse(mission_id)?;
+                let ids = ordered_task_ids
+                    .into_iter()
+                    .map(TaskId::parse)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let tasks = app.reorder_tasks(
+                    &ctx,
+                    ReorderTasksInput {
+                        mission_id: mid,
+                        expected_mission_version,
+                        ordered_task_ids: ids,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&tasks))
+                } else {
+                    Ok(format!("Reordered {} task(s)", tasks.len()))
+                }
+            }
+            TaskSubcommand::BindGraph {
+                task_id,
+                expected_version,
+                graph,
+                inputs,
+                permissions,
+                validator_id,
+                validation_payload,
+            } => {
+                let tid = TaskId::parse(task_id)?;
+                let parsed_inputs: serde_json::Value =
+                    serde_json::from_str(&inputs).map_err(|e| AppError::ValidationFailed {
+                        message: format!("invalid --inputs JSON: {e}"),
+                        diagnostics: vec![],
+                    })?;
+                let parsed_payload = validation_payload
+                    .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+                    .transpose()
+                    .map_err(|e| AppError::ValidationFailed {
+                        message: format!("invalid --validation-payload JSON: {e}"),
+                        diagnostics: vec![],
+                    })?;
+                let bound = app.bind_task_graph(
+                    &ctx,
+                    BindTaskGraphInput {
+                        task_id: tid,
+                        expected_version,
+                        relative_path: Some(graph),
+                        raw_json: None,
+                        inputs: parsed_inputs,
+                        granted_permissions: permissions,
+                        validator_id,
+                        validation_payload: parsed_payload,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&bound))
+                } else {
+                    Ok(format!(
+                        "Bound Task {} -> {} (digest={})",
+                        bound.task_id,
+                        bound.assigned_graph_ref.as_deref().unwrap_or(""),
+                        bound.graph_definition_digest.as_deref().unwrap_or("")
+                    ))
+                }
+            }
+            TaskSubcommand::Attempts { task_id } => {
+                let tid = TaskId::parse(task_id)?;
+                let list = app.list_task_attempts(&ctx, &tid)?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                "#{} {} | run={} | {} | safety={:?}",
+                                a.attempt_no,
+                                a.attempt_id,
+                                a.run_id,
+                                a.status,
+                                a.retry_safety_decision
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            TaskSubcommand::Retry { task_id, rationale } => {
+                let tid = TaskId::parse(task_id)?;
+                let detail = app.request_task_retry(
+                    &ctx,
+                    RequestTaskRetryInput {
+                        task_id: tid,
+                        rationale,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Explicit Retry Mission {} -> {:?}",
+                        detail.mission.mission_id, detail.mission.status
+                    ))
+                }
+            }
+        },
+        TopCommand::Loop { action } => match action {
+            LoopSubcommand::Status { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let st = app.get_loop_status(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&st))
+                } else {
+                    Ok(format!(
+                        "Loop Status {}: {:?} | evals={:?}",
+                        st.mission.mission_id,
+                        st.mission.status,
+                        st.latest_evaluation.as_ref().map(|e| e.verdict)
+                    ))
+                }
+            }
+            LoopSubcommand::Advance {
+                mission_id,
+                max_steps,
+            } => {
+                let mid = MissionId::parse(mission_id)?;
+                let detail = app.advance_mission(
+                    &ctx,
+                    AdvanceMissionInput {
+                        mission_id: mid,
+                        max_steps,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&detail))
+                } else {
+                    Ok(format!(
+                        "Advanced Mission {} -> {:?}",
+                        detail.mission.mission_id, detail.mission.status
+                    ))
+                }
+            }
+            LoopSubcommand::Evaluations { mission_id } => {
+                let mid = MissionId::parse(mission_id)?;
+                let list = app.list_loop_evaluations(&ctx, &mid)?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "{} | att={} | {:?} | safety={:?} | retry={} | {}",
+                                e.evaluation_id,
+                                e.attempt_no,
+                                e.verdict,
+                                e.retry_safety_decision,
+                                e.retry_allowed,
+                                e.reason_code
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            LoopSubcommand::RetrySafety { task_id } => {
+                let tid = TaskId::parse(task_id)?;
+                let insp = app.inspect_retry_safety(&ctx, &tid)?;
+                if cli.json {
+                    Ok(to_json(&insp))
+                } else {
+                    Ok(format!(
+                        "RetrySafety {}: {:?} ({}) - {}",
+                        insp.task_id,
+                        insp.assessment.decision,
+                        insp.assessment.reason_code,
+                        insp.assessment.reason
                     ))
                 }
             }

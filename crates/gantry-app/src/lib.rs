@@ -3,6 +3,8 @@ pub mod dto;
 pub mod error;
 pub mod graph_dto;
 pub mod graph_service;
+pub mod loop_dto;
+pub mod loop_service;
 pub mod ports;
 pub mod service;
 
@@ -34,7 +36,11 @@ pub use gantry_harness::{
     HarnessConfigFormat, PlannedFileOp, PlannedProposal,
 };
 pub use gantry_loop::{
+    assess_retry_safety, build_and_validate_mission_plan, evaluate_task_attempt,
+    DeterministicMissionPlanner, EvaluationDecision, EvaluationInput, FrozenMissionPlan,
     LoopValidatingRunner, LoopValidationInput, LoopValidationOutcome, MissionDescriptor,
+    MissionExecutionPolicy, MissionPlannerPort, NodeSideEffectEvidence, PlannedTaskSpec,
+    RetrySafetyAssessment, RetrySafetyDecision, RetrySafetyEvidence, ToolInvocationEvidence,
 };
 pub use graph_dto::{
     CheckpointRecord, EventEnvelope, EventPollResult, GraphDefinitionDetail,
@@ -44,14 +50,24 @@ pub use graph_dto::{
     RegisterToolInput, ResumeGraphRunInput, SetToolAvailabilityInput, StartGraphRunInput,
     ToolInvocationRecord, ToolRecord, ToolValidationResult, ValidateGraphInput,
 };
-pub use ports::{
-    AppliedMigrationInfo, ApplyFaultHook, ApplyFaultPoint, CanonicalProjectRoot, CommitScanPayload,
-    ExecutionLockInfo, FsApplyOperation, FsRollbackOperation, FsRollbackOutcome, GraphFaultHook,
-    GraphFaultPoint, GraphRunSnapshotRow, HarnessFsPort, IdempotencyCheckOutcome,
-    NewApprovalRequestRow, NewAuditEventRow, NewChangeRequestRow, NewChangeValidationRow,
-    NewCheckpointRow, NewEventStreamRow, NewGraphRunRow, NewNodeApprovalRequestRow,
-    NewNodeExecutionRow, NewProjectRow, NewRunValidationReportRow, NewToolInvocationRow,
-    NoopFaultHook, NoopGraphFaultHook, PlatformInfo, ReplacePlanPayload, StoragePort,
-    StorageStatus,
+pub use loop_dto::{
+    AdvanceMissionInput, BindTaskGraphInput, CreateMissionInput, CreateTaskInput,
+    LoopEvaluationRecord, LoopStatusSummary, MissionDetail, MissionPlanValidationResult,
+    MissionRecoveryCandidate, MissionRecoveryInspection, MissionSummary, ReorderTasksInput,
+    RequestTaskRetryInput, RetrySafetyInspection, RunValidationReportRecord, TaskAttemptRecord,
+    TaskRecord, UpdateMissionInput, UpdateTaskInput,
 };
+pub use ports::{
+    AppliedMigrationInfo, ApplyFaultHook, ApplyFaultPoint, BindTaskGraphRow, CanonicalProjectRoot,
+    CommitScanPayload, ExecutionLockInfo, FsApplyOperation, FsRollbackOperation, FsRollbackOutcome,
+    GraphFaultHook, GraphFaultPoint, GraphRunSnapshotRow, HarnessFsPort, IdempotencyCheckOutcome,
+    MissionStatePatch, NewApprovalRequestRow, NewAuditEventRow, NewChangeRequestRow,
+    NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow, NewGraphRunRow,
+    NewLoopEvaluationRow, NewMissionRow, NewNodeApprovalRequestRow, NewNodeExecutionRow,
+    NewProjectRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow, NewToolInvocationRow,
+    NoopFaultHook, NoopGraphFaultHook, PlatformInfo, ReplacePlanPayload, StoragePort,
+    StorageStatus, TaskAttemptPatch, TaskStatePatch,
+};
+#[cfg(feature = "test-fault-injection")]
+pub use ports::{LoopFaultHook, LoopFaultPoint};
 pub use service::{PlatformApi, PlatformApp, CANONICAL_TABLE_COUNT};

@@ -6,8 +6,9 @@ use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
     ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId, ChangeRequestStatus,
     DiagnosticSeverity, ExpectedFileState, GraphRunId, GraphRunStatus, HarnessSnapshotId,
-    ItemApplyState, NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel,
-    ScanId, UtcTimestamp, ValidationReportId, ValidationStatus, ValidatorPort,
+    ItemApplyState, MissionId, NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus,
+    ProtectionLevel, ScanId, TaskId, UtcTimestamp, ValidationReportId, ValidationStatus,
+    ValidatorPort,
 };
 use gantry_graph::{AgentProviderPort, ToolExecutorPort};
 use gantry_harness::{
@@ -35,6 +36,12 @@ use crate::graph_dto::{
     ProviderValidationResult, RegisterProviderProfileInput, RegisterToolInput, ResumeGraphRunInput,
     SetToolAvailabilityInput, StartGraphRunInput, ToolRecord, ToolValidationResult,
     ValidateGraphInput,
+};
+use crate::loop_dto::{
+    AdvanceMissionInput, BindTaskGraphInput, CreateMissionInput, CreateTaskInput,
+    LoopEvaluationRecord, LoopStatusSummary, MissionDetail, MissionPlanValidationResult,
+    MissionRecoveryInspection, MissionSummary, ReorderTasksInput, RequestTaskRetryInput,
+    RetrySafetyInspection, TaskAttemptRecord, TaskRecord, UpdateMissionInput, UpdateTaskInput,
 };
 use crate::ports::{
     ApplyFaultHook, ApplyFaultPoint, CommitScanPayload, FsApplyOperation, FsRollbackOperation,
@@ -297,6 +304,110 @@ pub trait PlatformApi: Send + Sync {
         after_seq: i64,
         limit: usize,
     ) -> AppResult<EventPollResult>;
+
+    // Engineering Loop, Mission & Task Orchestration (Mission 04)
+    fn create_mission(
+        &self,
+        ctx: &RequestContext,
+        req: CreateMissionInput,
+    ) -> AppResult<MissionSummary>;
+    fn list_missions(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<MissionSummary>>;
+    fn get_mission(&self, ctx: &RequestContext, mission_id: &MissionId)
+        -> AppResult<MissionDetail>;
+    fn update_mission(
+        &self,
+        ctx: &RequestContext,
+        req: UpdateMissionInput,
+    ) -> AppResult<MissionSummary>;
+    fn validate_mission_plan(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionPlanValidationResult>;
+    fn start_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail>;
+    fn advance_mission(
+        &self,
+        ctx: &RequestContext,
+        req: AdvanceMissionInput,
+    ) -> AppResult<MissionDetail>;
+    fn pause_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionSummary>;
+    fn resume_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail>;
+    fn cancel_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail>;
+    fn inspect_mission_recovery(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<MissionRecoveryInspection>;
+    fn recover_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail>;
+
+    fn create_task(&self, ctx: &RequestContext, req: CreateTaskInput) -> AppResult<TaskRecord>;
+    fn list_tasks(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<TaskRecord>>;
+    fn get_task(&self, ctx: &RequestContext, task_id: &TaskId) -> AppResult<TaskRecord>;
+    fn update_task(&self, ctx: &RequestContext, req: UpdateTaskInput) -> AppResult<TaskRecord>;
+    fn reorder_tasks(
+        &self,
+        ctx: &RequestContext,
+        req: ReorderTasksInput,
+    ) -> AppResult<Vec<TaskRecord>>;
+    fn bind_task_graph(
+        &self,
+        ctx: &RequestContext,
+        req: BindTaskGraphInput,
+    ) -> AppResult<TaskRecord>;
+    fn list_task_attempts(
+        &self,
+        ctx: &RequestContext,
+        task_id: &TaskId,
+    ) -> AppResult<Vec<TaskAttemptRecord>>;
+    fn request_task_retry(
+        &self,
+        ctx: &RequestContext,
+        req: RequestTaskRetryInput,
+    ) -> AppResult<MissionDetail>;
+
+    fn get_loop_status(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<LoopStatusSummary>;
+    fn list_loop_evaluations(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<LoopEvaluationRecord>>;
+    fn inspect_retry_safety(
+        &self,
+        ctx: &RequestContext,
+        task_id: &TaskId,
+    ) -> AppResult<RetrySafetyInspection>;
 }
 
 /// Shared Application composition service wired by CLI and Desktop composition roots.
@@ -3195,5 +3306,177 @@ impl PlatformApi for PlatformApp {
         limit: usize,
     ) -> AppResult<EventPollResult> {
         self.poll_events_impl(ctx, project_id, after_seq, limit)
+    }
+
+    fn create_mission(
+        &self,
+        ctx: &RequestContext,
+        req: CreateMissionInput,
+    ) -> AppResult<MissionSummary> {
+        self.create_mission_impl(ctx, req)
+    }
+
+    fn list_missions(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<Vec<MissionSummary>> {
+        self.list_missions_impl(ctx, project_id)
+    }
+
+    fn get_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail> {
+        self.get_mission_impl(ctx, mission_id)
+    }
+
+    fn update_mission(
+        &self,
+        ctx: &RequestContext,
+        req: UpdateMissionInput,
+    ) -> AppResult<MissionSummary> {
+        self.update_mission_impl(ctx, req)
+    }
+
+    fn validate_mission_plan(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionPlanValidationResult> {
+        self.validate_mission_plan_impl(ctx, mission_id)
+    }
+
+    fn start_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail> {
+        self.start_mission_impl(ctx, mission_id)
+    }
+
+    fn advance_mission(
+        &self,
+        ctx: &RequestContext,
+        req: AdvanceMissionInput,
+    ) -> AppResult<MissionDetail> {
+        self.advance_mission_impl(ctx, req)
+    }
+
+    fn pause_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionSummary> {
+        self.pause_mission_impl(ctx, mission_id)
+    }
+
+    fn resume_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail> {
+        self.resume_mission_impl(ctx, mission_id)
+    }
+
+    fn cancel_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail> {
+        self.cancel_mission_impl(ctx, mission_id)
+    }
+
+    fn inspect_mission_recovery(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+    ) -> AppResult<MissionRecoveryInspection> {
+        self.inspect_mission_recovery_impl(ctx, project_id)
+    }
+
+    fn recover_mission(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<MissionDetail> {
+        self.recover_mission_impl(ctx, mission_id)
+    }
+
+    fn create_task(&self, ctx: &RequestContext, req: CreateTaskInput) -> AppResult<TaskRecord> {
+        self.create_task_impl(ctx, req)
+    }
+
+    fn list_tasks(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<TaskRecord>> {
+        self.list_tasks_impl(ctx, mission_id)
+    }
+
+    fn get_task(&self, ctx: &RequestContext, task_id: &TaskId) -> AppResult<TaskRecord> {
+        self.get_task_impl(ctx, task_id)
+    }
+
+    fn update_task(&self, ctx: &RequestContext, req: UpdateTaskInput) -> AppResult<TaskRecord> {
+        self.update_task_impl(ctx, req)
+    }
+
+    fn reorder_tasks(
+        &self,
+        ctx: &RequestContext,
+        req: ReorderTasksInput,
+    ) -> AppResult<Vec<TaskRecord>> {
+        self.reorder_tasks_impl(ctx, req)
+    }
+
+    fn bind_task_graph(
+        &self,
+        ctx: &RequestContext,
+        req: BindTaskGraphInput,
+    ) -> AppResult<TaskRecord> {
+        self.bind_task_graph_impl(ctx, req)
+    }
+
+    fn list_task_attempts(
+        &self,
+        ctx: &RequestContext,
+        task_id: &TaskId,
+    ) -> AppResult<Vec<TaskAttemptRecord>> {
+        self.list_task_attempts_impl(ctx, task_id)
+    }
+
+    fn request_task_retry(
+        &self,
+        ctx: &RequestContext,
+        req: RequestTaskRetryInput,
+    ) -> AppResult<MissionDetail> {
+        self.request_task_retry_impl(ctx, req)
+    }
+
+    fn get_loop_status(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<LoopStatusSummary> {
+        self.get_loop_status_impl(ctx, mission_id)
+    }
+
+    fn list_loop_evaluations(
+        &self,
+        ctx: &RequestContext,
+        mission_id: &MissionId,
+    ) -> AppResult<Vec<LoopEvaluationRecord>> {
+        self.list_loop_evaluations_impl(ctx, mission_id)
+    }
+
+    fn inspect_retry_safety(
+        &self,
+        ctx: &RequestContext,
+        task_id: &TaskId,
+    ) -> AppResult<RetrySafetyInspection> {
+        self.inspect_retry_safety_impl(ctx, task_id)
     }
 }

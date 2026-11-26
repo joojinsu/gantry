@@ -4,8 +4,10 @@ use std::process::Command;
 use gantry_app::{
     ApplyStatusSummary, ApprovalRequestRecord, ChangePlanDiff, ChangeRequestDetail,
     ChangeRequestSummary, GraphRunDetail, GraphValidationResult, HarnessScanResult,
-    HarnessValidationResult, PlatformInfo, ProjectRecord, ProviderProfileRecord,
-    ProviderValidationResult, StorageStatus, ToolRecord,
+    HarnessValidationResult, LoopEvaluationRecord, LoopStatusSummary, MissionDetail,
+    MissionPlanValidationResult, MissionSummary, PlatformInfo, ProjectRecord,
+    ProviderProfileRecord, ProviderValidationResult, RetrySafetyInspection, StorageStatus,
+    TaskAttemptRecord, TaskRecord, ToolRecord,
 };
 use tempfile::TempDir;
 
@@ -76,7 +78,7 @@ fn cli_version_platform_info_and_storage_status_work_with_temp_db() {
     assert!(status.quick_check_ok);
     assert_eq!(status.canonical_tables_present, 20);
     assert!(status.missing_tables.is_empty());
-    assert_eq!(status.applied_migrations.len(), 3);
+    assert_eq!(status.applied_migrations.len(), 4);
 }
 
 #[test]
@@ -351,4 +353,148 @@ fn cli_mission_03_graph_tool_and_provider_end_to_end_smoke() {
             .expect("trace");
     assert_eq!(trace.node_executions.len(), 3);
     assert_eq!(trace.tool_invocations.len(), 1);
+}
+
+#[test]
+fn cli_mission_04_engineering_loop_end_to_end_smoke() {
+    let bin = env!("CARGO_BIN_EXE_gantry");
+    let db_dir = TempDir::new().expect("db dir");
+    let proj_dir = TempDir::new().expect("proj dir");
+    let db_str = db_dir
+        .path()
+        .join("m04_cli.db")
+        .to_str()
+        .expect("utf8")
+        .to_string();
+    let proj_str = proj_dir.path().to_str().expect("utf8").to_string();
+
+    fs::create_dir_all(proj_dir.path().join(".gantry/graphs")).expect("mkdir");
+    fs::write(
+        proj_dir.path().join(".gantry/harness.toml"),
+        "schema_version = 1\nid = \"cli-m04\"\nname = \"CLI M04\"\nversion = \"1.0.0\"\nadapter_profile = \"rust-sqlite\"\n",
+    )
+    .expect("write manifest");
+
+    let graph_json = r#"{
+  "schema_version": 1,
+  "graph_id": "cli-m04-task-graph",
+  "name": "CLI M04 Task Graph",
+  "version": "1.0.0",
+  "description": "Echo for Loop task",
+  "inputs": [],
+  "outputs": [],
+  "nodes": [
+    {
+      "node_id": "echo",
+      "display_name": "Echo",
+      "node_type": "ToolNode",
+      "config": {
+        "kind": "Tool",
+        "tool_id": "gantry.echo",
+        "tool_version": "1.0.0",
+        "static_args": {"message": "hello-loop"}
+      }
+    }
+  ],
+  "edges": []
+}"#;
+    fs::write(proj_dir.path().join(".gantry/graphs/task.json"), graph_json)
+        .expect("write task graph");
+
+    let run_cli = |args: &[&str]| -> Vec<u8> {
+        let mut full = vec!["--db", &db_str, "--json"];
+        full.extend_from_slice(args);
+        let out = Command::new(bin).args(&full).output().expect("exec cli");
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    let proj: ProjectRecord = serde_json::from_slice(&run_cli(&[
+        "project",
+        "register",
+        &proj_str,
+        "--adapter",
+        "rust-sqlite",
+    ]))
+    .expect("register");
+    let _scan: HarnessScanResult =
+        serde_json::from_slice(&run_cli(&["project", "scan", proj.project_id.as_str()]))
+            .expect("scan");
+
+    let mission: MissionSummary = serde_json::from_slice(&run_cli(&[
+        "mission",
+        "create",
+        proj.project_id.as_str(),
+        "--title",
+        "CLI Loop Mission",
+        "--goal",
+        "Verify CLI orchestration",
+        "--retry-budget",
+        "1",
+    ]))
+    .expect("mission create");
+
+    let task: TaskRecord = serde_json::from_slice(&run_cli(&[
+        "task",
+        "create",
+        mission.mission_id.as_str(),
+        "--title",
+        "Task 1",
+    ]))
+    .expect("task create");
+    let _bound: TaskRecord = serde_json::from_slice(&run_cli(&[
+        "task",
+        "bind-graph",
+        task.task_id.as_str(),
+        "--expected-version",
+        &task.version.to_string(),
+        "--graph",
+        ".gantry/graphs/task.json",
+    ]))
+    .expect("task bind-graph");
+
+    let plan_val: MissionPlanValidationResult = serde_json::from_slice(&run_cli(&[
+        "mission",
+        "validate",
+        mission.mission_id.as_str(),
+    ]))
+    .expect("mission validate");
+    assert_eq!(plan_val.status, gantry_domain::ValidationStatus::Pass);
+
+    let detail: MissionDetail = serde_json::from_slice(&run_cli(&[
+        "--idempotency-key",
+        "cli_m04_start",
+        "mission",
+        "start",
+        mission.mission_id.as_str(),
+    ]))
+    .expect("mission start");
+    assert_eq!(
+        detail.mission.status,
+        gantry_domain::MissionStatus::Completed
+    );
+
+    let _loop_st: LoopStatusSummary =
+        serde_json::from_slice(&run_cli(&["loop", "status", mission.mission_id.as_str()]))
+            .expect("loop status");
+    let evals: Vec<LoopEvaluationRecord> = serde_json::from_slice(&run_cli(&[
+        "loop",
+        "evaluations",
+        mission.mission_id.as_str(),
+    ]))
+    .expect("loop evaluations");
+    assert_eq!(evals.len(), 1);
+    let attempts: Vec<TaskAttemptRecord> =
+        serde_json::from_slice(&run_cli(&["task", "attempts", task.task_id.as_str()]))
+            .expect("task attempts");
+    assert_eq!(attempts.len(), 1);
+    let rs: RetrySafetyInspection =
+        serde_json::from_slice(&run_cli(&["loop", "retry-safety", task.task_id.as_str()]))
+            .expect("retry safety");
+    assert_eq!(rs.task_id, task.task_id);
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { formatBackendError, tauriApiClient, type GantryApiClient } from './api';
 import { CatalogWorkspace } from './CatalogWorkspace';
 import { GraphStudioWorkspace } from './GraphStudioWorkspace';
+import { LoopWorkspace } from './LoopWorkspace';
 import type {
   ApplyStatusSummary,
   AuditEventRecord,
@@ -18,7 +19,7 @@ import type {
   StorageStatus,
 } from './types';
 
-type TabKey = 'projects' | 'harness' | 'changes' | 'graphs' | 'catalog';
+type TabKey = 'projects' | 'harness' | 'changes' | 'loop' | 'graphs' | 'catalog';
 
 interface AppProps {
   client?: GantryApiClient;
@@ -477,6 +478,15 @@ export function App({ client = tauriApiClient }: AppProps) {
           onClick={() => setActiveTab('changes')}
         >
           Change Governance ({changes.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'loop'}
+          className={activeTab === 'loop' ? 'tab active' : 'tab'}
+          onClick={() => setActiveTab('loop')}
+        >
+          Engineering Loop
         </button>
         <button
           type="button"
@@ -1008,6 +1018,15 @@ export function App({ client = tauriApiClient }: AppProps) {
             )}
           </section>
         </main>
+      )}
+
+      {activeTab === 'loop' && (
+        <LoopWorkspace
+          client={client}
+          selectedProject={selectedProject}
+          onNotice={setBannerNotice}
+          onError={setBannerError}
+        />
       )}
 
       {activeTab === 'graphs' && (

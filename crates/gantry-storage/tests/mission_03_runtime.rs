@@ -170,9 +170,9 @@ fn upgrade_from_mission_02_v2_database_preserves_existing_data_and_applies_v3() 
         .expect("scan on v2");
     assert_eq!(scan.artifact_count, 1);
 
-    // 2. Reopen with full Mission 03 migrations (v2 -> v3).
-    let v3_storage =
-        SqliteStorage::open_and_migrate(DatabaseConfig::for_path(db_path)).expect("upgrade to v3");
+    // 2. Reopen with full Mission 03 migrations (v2 -> v3+).
+    let v3_storage = SqliteStorage::open_and_migrate_up_to(DatabaseConfig::for_path(db_path), 3)
+        .expect("upgrade to v3");
     let status = v3_storage.get_storage_status().expect("v3 status");
     assert_eq!(status.applied_migrations.len(), 3);
     assert_eq!(status.applied_migrations[2].version, 3);

@@ -204,3 +204,39 @@ impl fmt::Display for SideEffectClass {
         f.write_str(self.as_str())
     }
 }
+
+/// Evaluation verdict matching `0001_initial_schema.sql` `loop_evaluations.verdict` CHECK constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EvaluationVerdict {
+    Pass,
+    RetryableFailure,
+    EscalationRequired,
+    TerminalFailure,
+}
+
+impl EvaluationVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pass => "Pass",
+            Self::RetryableFailure => "RetryableFailure",
+            Self::EscalationRequired => "EscalationRequired",
+            Self::TerminalFailure => "TerminalFailure",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Pass" => Some(Self::Pass),
+            "RetryableFailure" => Some(Self::RetryableFailure),
+            "EscalationRequired" => Some(Self::EscalationRequired),
+            "TerminalFailure" => Some(Self::TerminalFailure),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for EvaluationVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
