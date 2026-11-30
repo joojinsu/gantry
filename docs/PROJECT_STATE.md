@@ -1,10 +1,10 @@
 # Engineering Platform — Current Project State
 
 - Last Updated: 2026-11-26
-- Current Mission: NONE (Mission 04 Residual Safety Hardening Addendum 02 & 03 Complete — Awaiting Independent Audit & Git Approval)
-- Current Status: MISSION-04 COMMITTED (`28ad958`) / ADDENDUM-02 & ADDENDUM-03 (`RS02-AUDIT-01` RESOLVED) IN UNCOMMITTED WORKING TREE / AWAITING AUDIT & COMMIT APPROVAL
-- Last Completed Mission: MISSION-04 + Addendum 02 & Addendum 03 (2026-11-26, PASS)
-- Next Action: `docs/history/MISSION-04/residual-safety-hardening-report.md` 및 Addendum 02/03 Git Diff 독립 감사·커밋 승인 후 Mission 05 (Local Engine Process Daemon & Live Provider/Secret Store) 착수 여부 결정
+- Current Mission: MISSION-05 (Phase A: Local Engine Daemon & IPC Architecture / ADR Design — APPROVED, AWAITING DOCS COMMIT REVIEW; PHASE B NOT AUTHORIZED)
+- Current Status: MISSION-04 + ADDENDUM 02 & 03 COMMITTED (`bab4e5f` → `origin/master`) / MISSION-05 PHASE A APPROVED (`ADR-0007`~`ADR-0010` `ACCEPTED`, `OQ-M05-01`~`05` RESOLVED — PHASE B IMPLEMENTATION NOT AUTHORIZED OR STARTED)
+- Last Completed Mission: MISSION-04 + Addendum 02 & Addendum 03 (`bab4e5f`, 2026-11-26, PASS); MISSION-05 Phase A Design & Decision Approval (2026-11-26, APPROVED)
+- Next Action: 사용자가 Phase A 동기화 문서 및 Git Diff를 검토한 뒤 Phase A 문서 커밋 여부와 별도 **Mission 05 Phase B 구현 명세/범위/Gate-by-Gate 승인** 진행 여부를 결정한다 (Phase B 구현 미착수)
 
 ## Confirmed Direction (Approved 2026-11-25)
 
@@ -28,11 +28,15 @@
 - Mission 01 완료 및 커밋/푸시(`5517914` → `origin/master`): 9개 `gantry-*` Workspace, `gantry-domain`, `gantry-storage` (`rusqlite` + `0001_initial_schema.sql` 20 tables), 공유 `gantry-app::PlatformApi`, CLI/Desktop 최소 쉘
 - Mission 02 완료 및 커밋/푸시(`a68f2ea` → `origin/master`): Project Registry, Harness Core, Change Governance, `GrantApproval`/`DenyApproval`, Windows Atomic Apply & 9단계 복구(`REV-08`), Governed Rollback(`REV-10` Part 1), Migration v2, CLI & Desktop GUI
 - Mission 03 완료 및 커밋/푸시(`534c0df` → `origin/master`): Graph Runtime(정규 JSON v1, 8단계 컴파일러, ADR-0006 7종 노드, 체크포인트·크래시 복구), `REV-09` 안전 표현식/예산 초과 종단 `Failed`, `REV-01` 단일 `ValidatorPort`, Tool Registry, 오프라인 Mock Agent Provider, Migration v3, CLI/Desktop `Graph Studio` & `Tools & Providers`, `M03-HARDEN-01` 비멱등 Tool 재시도 Fail-Closed 보완 (Rust 49/49, UI 4/4)
-- **Mission 04 완료 (`28ad958` → `origin/master`) & Residual Safety Hardening Addendum 02 (`PASS`, 2026-11-26 — 미커밋 워킹 트리)**:
+- **Mission 04 + Addendum 02 & Addendum 03 커밋/푸시(`bab4e5f` → `origin/master`, 2026-11-26, PASS)**:
   - **Engineering Loop Runtime (`gantry-domain` + `gantry-loop` + `gantry-app`)**: `TaskAttemptId`/`EvaluationId`/`EvaluationVerdict`, Mission 12상태·Task 9상태 스키마 1:1 정합성(`§4.4`, `Paused -> Retrying` 안전 재시도 전이 포함), 결정론적 `MissionPlannerPort` & `plan_hash`/`snapshot_id` 동결, 순차 Task(`seq_no`) 디스패치 및 Graph Runtime 1:1 위임, 단일 활성 `TaskAttempt`(`idx_task_attempts_single_active`), 미연결 orphan `GraphRun` left anti-join Fail-Closed 탐지(`F04-01`), `WaitingApproval` 비조기평가 및 `grant_approval` 후 재개
   - **Addendum 02 & Addendum 03 (`RS-01` ~ `RS-03`, `RS02-AUDIT-01` Resolved)**: ① `request_task_retry_impl`에서 이미 `RetryableFailure`로 선차감된 `TaskStatus::Retrying` 재시도의 `retries_used` 이중 차감 방지(경계 예산 `0`/`1` + 새 재시도 `+1` + 실행 단일성), ② `cancel_mission_impl`의 `GraphRunLockGuard` 기반 `mission:{id} → run:{id}` 사전순 오름차순 all-or-nothing 선획득·재검증·취소·Step C 직전 최종 Orphan 검사 및 실패 시 `ORPHAN_GRAPH_CANCEL_INCOMPLETE` Fail-Closed 전환(종료 Orphan 증거 보존), ③ `inspect_mission_recovery_impl`·`start_mission`·`recover_mission`의 `Requested` Mission 대상 Orphan 최우선 검사
   - **검증**: Rust **67/67** 통과(기존 60 + Addendum 02 3종 + Addendum 03 `RS02-03-T1~T4` 4종), UI Vitest **5/5** 통과, `fmt`/`check`/`clippy -D warnings`/`build -p gantry-cli`/`build -p gantry-desktop`/`npm run build` 통과, `test-fault-injection` CLI/Desktop 미노출 및 Migration v1~v4 SHA-256 불변 확인 (`NOT PERFORMED`: 수동 데스크톱 GUI 창 시각 검증)
   - **기록**: `docs/history/MISSION-04/implementation-design.md`, `docs/history/MISSION-04/final-report.md`, `docs/history/MISSION-04/residual-safety-hardening-report.md`
+- **Mission 05 Phase A — Architecture & ADR Design (`APPROVED (PHASE A)`, 2026-11-26, 미커밋 문서 작업)**:
+  - **승인 반영 완료 (`docs/missions/MISSION-05/phase-a-approval.md`)**: `ADR-0007`~`ADR-0010` **`ACCEPTED`** 확정 (`apps/daemon` 얇은 엔트리포인트 `gantry-daemon`, Pre-Handshake OS SID/PID 검증 및 비밀 수준 256-bit 토큰, `--offline-readonly` 제외 및 `RS02-AUDIT-01` 3건 Phase B-3 포함, Refuse + `--drain --timeout 30s` 만료/불확실 시 종료 중단/`--force-stop` 제외, 15분 Auto Idle TTL, `event_seq` 권위 원본 + 오버플로우/갭 재동기화) 및 `OQ-M05-01`~`05` 종결
+  - **문서**: `docs/history/MISSION-05/architecture-design.md`, `docs/history/MISSION-05/decision-record.md`, `docs/history/MISSION-05/final-report.md`, `docs/decisions/ADR-0007`~`ADR-0010`
+  - **주의**: Phase A 승인은 문서/아키텍처 확정만을 의미하며 **Phase B 구현은 아직 승인·착수되지 않음** (`HEAD = bab4e5f` 불변)
 
 ## Review Findings Traceability (`REV-01`~`REV-10`)
 
@@ -48,14 +52,16 @@
 - **`REV-10` (Part 1)** *(RESOLVED in M02)*: `CreateRollbackChangeRequest` 및 Project/Adapter/Provider 비비밀 메타데이터 뷰 완료
 
 ### 후속 Mission 이월 항목 (보존)
-- **Mission 05+**: `REV-05` (`system:engine:singleton` 임대 키 및 Local Engine Process IPC 자동 감지·핸드오프), `REV-10` (Part 2: OS Keychain / 전체 Provider Secret 설정 UI), 선택적 실상용 Provider 어댑터(별도 승인 시), 및 Keyed Non-Idempotent Tool Retry (`ToolExecutor` 종단간 중복 방지 계약 완료 후)
+- **Mission 05 Phase B+ (구현 명세·범위·단계별 승인 대기)**: `REV-05` (`system:engine:singleton` 임대 키 및 `apps/daemon` + Windows Named Pipe IPC 자동 기동·핸드셰이크 — Phase A `ADR-0007`~`ADR-0010` `ACCEPTED`, **구현 미착수**), `RS02-AUDIT-01` 3건(`start_graph_run(task_id=...)`, `resume_graph_run`, `cancel_graph_run`/`deny_approval` 락 정렬, `ADR-0009` §4), `StoragePort::renew_execution_lock`
+- **Mission 06+**: `REV-10` (Part 2: OS Keychain / 전체 Provider Secret 설정 UI — `ADR-0008`에 IPC 비밀 경계만 명시), 선택적 실상용 Provider 어댑터(별도 승인 시), Phase B 범위 외 이연 항목(`--force-stop`, 독립 오프라인 DB 진단 도구), 및 Keyed Non-Idempotent Tool Retry (`ToolExecutor` 종단간 중복 방지 계약 완료 후)
 
 ## Open Items
 
-- **Git 커밋/푸시 승인 대기**: Mission 04 산출물은 미커밋 워킹 트리 상태(사용자 승인 없이 커밋/푸시하지 않음)
-- **수동 Desktop GUI 창 시각 스모크 테스트 (`NOT PERFORMED`)**: 헤드리스 에이전트 세션에서 자동화 UI 테스트(5/5)·TypeScript·Vite 프로덕션 빌드·Tauri 2 Windows 바이너리 링크까지 검증 완료; 사용자 데스크톱에서 `cargo run -p gantry-desktop` 시각 확인 권장
+- **Mission 05 Phase A 문서 커밋 검토 대기**: `ADR-0007`~`ADR-0010` (`ACCEPTED`), `OQ-M05-01`~`05` 종결 및 Phase A 동기화 문서가 미커밋 워킹 트리 상태(사용자 승인 없이 커밋/푸시/구현 금지)
+- **Phase B 미승인 상태**: Phase B 구현은 별도의 구현 명세, 범위 승인, Gate-by-Gate 실행 승인을 기다림
+- **수동 Desktop GUI 창 시각 스모크 테스트 (`NOT PERFORMED`)**: Mission 04 자동화 UI 테스트(5/5)·빌드 완료 상태 유지; 사용자 데스크톱에서 `cargo run -p gantry-desktop` 시각 확인 권장
 - **유지보수 참고**: `serde_yaml 0.9` deprecation(`gantry-harness::parser` 내 캡슐화) 및 `apps/desktop/ui` devDependency(`vitest`/`jsdom`) `npm audit` 3건(프로덕션 번들 미포함)
 
 ## Next Approval
 
-사용자가 `docs/history/MISSION-04/final-report.md`, `docs/history/MISSION-04/implementation-design.md` 및 Git Diff를 검토한 뒤 Mission 04 Git 커밋/푸시 여부와 **Mission 05 (Local Engine Process Daemon & Live Provider / Secret Store)** 착수를 명시적으로 승인한다. (Mission 05는 시작하지 않는다.)
+사용자가 Phase A 동기화 문서(`docs/history/MISSION-05/*`, `docs/decisions/ADR-0007`~`ADR-0010`, `docs/PROJECT_STATE.md`, `docs/history/mission-index.md`) 및 Git Diff를 검토한 뒤 Phase A 문서 커밋 여부를 승인하고, 이후 **Mission 05 Phase B 구현 명세 및 범위 승인** 여부를 별도로 결정한다. (구현 및 Git 커밋은 수행하지 않는다.)
