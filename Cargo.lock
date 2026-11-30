@@ -1087,6 +1087,7 @@ dependencies = [
  "gantry-graph",
  "gantry-harness",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -1117,6 +1118,23 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "gantry-daemon"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "gantry-adapters",
+ "gantry-app",
+ "gantry-domain",
+ "gantry-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

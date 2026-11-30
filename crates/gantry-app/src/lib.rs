@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod daemon;
 pub mod dto;
 pub mod error;
 pub mod graph_dto;
@@ -10,6 +11,12 @@ pub mod service;
 
 pub use commands::{
     ActorRef, ApprovalCommand, DenyApprovalCommand, GrantApprovalCommand, RequestContext,
+};
+pub use daemon::{
+    ClockPort, DaemonBootContext, DaemonConfig, DaemonControlHandle, DaemonMode, DaemonState,
+    DaemonTransportHook, NoopTransportHook, OsSingletonGuard, OsSingletonPort, OwnedDaemonSession,
+    ProcessLiveness, ProfileIdentityRef, ShutdownMode, ShutdownOutcome, SingletonAcquireOutcome,
+    SingletonCoordinator, StartupRecoveryCoordinator, StartupRecoveryReport, SystemClock,
 };
 pub use dto::{
     ApplyStatusSummary, ApprovalDecisionRecord, ApprovalRequestRecord, ArtifactCounts,
@@ -65,8 +72,9 @@ pub use ports::{
     NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow, NewGraphRunRow,
     NewLoopEvaluationRow, NewMissionRow, NewNodeApprovalRequestRow, NewNodeExecutionRow,
     NewProjectRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow, NewToolInvocationRow,
-    NoopFaultHook, NoopGraphFaultHook, PlatformInfo, ReplacePlanPayload, StoragePort,
-    StorageStatus, TaskAttemptPatch, TaskStatePatch,
+    NoopFaultHook, NoopGraphFaultHook, PlatformInfo, RenewedLockInfo, ReplacePlanPayload,
+    StoragePort, StorageStatus, TaskAttemptPatch, TaskStatePatch, VerifiedDeadOwnerProof,
+    SINGLETON_LOCK_KEY, SINGLETON_RELEASED_OWNER_PREFIX,
 };
 #[cfg(feature = "test-fault-injection")]
 pub use ports::{LoopFaultHook, LoopFaultPoint};

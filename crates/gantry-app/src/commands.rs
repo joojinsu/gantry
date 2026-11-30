@@ -37,6 +37,15 @@ impl RequestContext {
             idempotency_key: None,
         }
     }
+
+    pub fn for_system_recovery(client_id: impl Into<String>) -> Self {
+        Self {
+            correlation_id: CorrelationId::new(),
+            actor: ActorRef::SystemRecovery,
+            client_id: client_id.into(),
+            idempotency_key: None,
+        }
+    }
 }
 
 /// REV-02: Single canonical command for granting any approval target

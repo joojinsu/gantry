@@ -13,7 +13,7 @@ use gantry_graph::{
     AgentProviderProfile, AgentUsage, GraphNodeType, GraphRunUsage, ProviderAvailability,
     ProviderCapabilities, ProviderKind, SimpleSchema, ToolAvailability, ToolDefinition,
 };
-use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Row};
 
 use crate::migrations::sha256_hex;
 use crate::sqlite::{map_sql_err, SqliteStorage};
@@ -95,9 +95,7 @@ impl SqliteStorage {
         expires_at: &str,
     ) -> AppResult<IdempotencyCheckOutcome> {
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_idempotency_check", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_idempotency_check")?;
 
         let existing: Option<(String, String, String, Option<String>, String)> = tx
             .query_row(
@@ -1058,9 +1056,7 @@ impl SqliteStorage {
             serde_json::to_string(&tool.required_permissions).unwrap_or_else(|_| "[]".to_string());
 
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_upsert_tool", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_upsert_tool")?;
 
         let existing_created: Option<String> = tx
             .query_row(
@@ -1283,9 +1279,7 @@ impl SqliteStorage {
             })?;
 
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_upsert_provider", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_upsert_provider")?;
 
         let existing_created: Option<String> = tx
             .query_row(

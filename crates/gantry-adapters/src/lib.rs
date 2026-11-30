@@ -1,17 +1,21 @@
 //! Concrete local environment, filesystem, and deterministic tool/provider test adapters.
 
+pub mod daemon_identity;
 pub mod fs_adapter;
 pub mod mock_provider;
 pub mod mock_tools;
+pub mod os_singleton;
 
 use std::env;
 use std::path::PathBuf;
 
 use gantry_app::{AppError, AppResult};
 
+pub use daemon_identity::{compute_profile_identity_with_sid, ProfileIdentity};
 pub use fs_adapter::LocalFilesystemAdapter;
 pub use mock_provider::MockAgentProvider;
 pub use mock_tools::BuiltinToolExecutor;
+pub use os_singleton::{current_process_started_at_unix_ms, WindowsOsSingletonAdapter};
 
 /// Environment variable allowing explicit override of the local SQLite runtime DB path.
 pub const GANTRY_DB_PATH_ENV: &str = "GANTRY_DB_PATH";

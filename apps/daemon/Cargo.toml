@@ -1,0 +1,26 @@
+[package]
+name = "gantry-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gantry-daemon"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+gantry-adapters.workspace = true
+gantry-app.workspace = true
+gantry-domain.workspace = true
+gantry-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true

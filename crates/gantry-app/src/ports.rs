@@ -462,6 +462,28 @@ pub trait StoragePort: Send + Sync {
         expected_fencing_token: i64,
     ) -> AppResult<()>;
     fn get_execution_lock_info(&self, resource_key: &str) -> AppResult<Option<ExecutionLockInfo>>;
+    fn list_execution_locks(&self) -> AppResult<Vec<ExecutionLockInfo>>;
+    fn renew_execution_lock(
+        &self,
+        resource_key: &str,
+        owner_id: &str,
+        expected_fencing_token: i64,
+        ttl_seconds: i64,
+        now_utc: &str,
+    ) -> AppResult<RenewedLockInfo>;
+    fn claim_singleton_lock(
+        &self,
+        new_owner_id: &str,
+        ttl_seconds: i64,
+        now_utc: &str,
+        dead_owner_proof: Option<&VerifiedDeadOwnerProof>,
+    ) -> AppResult<i64>;
+    fn release_singleton_lock_in_place(
+        &self,
+        owner_id: &str,
+        expected_fencing_token: i64,
+        now_utc: &str,
+    ) -> AppResult<()>;
 
     // Graph Runs & Immutable Snapshots
     fn insert_graph_run(&self, row: &NewGraphRunRow) -> AppResult<GraphRunSummary>;
@@ -662,6 +684,24 @@ pub enum IdempotencyCheckOutcome {
     Acquired,
     AlreadyCompleted { response_json: Option<String> },
     InProgress,
+}
+
+pub use crate::daemon::singleton::VerifiedDeadOwnerProof;
+
+/// Canonical SQLite singleton lock resource key ratified by REV-05 / ADR-0007.
+pub const SINGLETON_LOCK_KEY: &str = "system:engine:singleton";
+
+/// Owner prefix recorded on clean daemon shutdown (`release_singleton_lock_in_place`)
+/// so the monotonic `fencing_token` row stays intact across restarts.
+pub const SINGLETON_RELEASED_OWNER_PREFIX: &str = "released:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewedLockInfo {
+    pub resource_key: String,
+    pub owner_id: String,
+    pub fencing_token: i64,
+    pub heartbeat_at: String,
+    pub expires_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

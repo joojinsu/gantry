@@ -9,8 +9,10 @@ use gantry_app::{
     NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow, NewGraphRunRow,
     NewLoopEvaluationRow, NewMissionRow, NewNodeApprovalRequestRow, NewNodeExecutionRow,
     NewProjectRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow, NewToolInvocationRow,
-    ProjectRecord, ReplacePlanPayload, RunValidationReportRecord, StoragePort, StorageStatus,
-    TaskAttemptPatch, TaskAttemptRecord, TaskRecord, TaskStatePatch, ToolInvocationRecord,
+    ProjectRecord, RenewedLockInfo, ReplacePlanPayload, RunValidationReportRecord, StoragePort,
+    StorageStatus, TaskAttemptPatch, TaskAttemptRecord, TaskRecord, TaskStatePatch,
+    ToolInvocationRecord, VerifiedDeadOwnerProof, SINGLETON_LOCK_KEY,
+    SINGLETON_RELEASED_OWNER_PREFIX,
 };
 use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
@@ -35,9 +37,7 @@ impl StoragePort for SqliteStorage {
 
     fn insert_project(&self, row: &NewProjectRow) -> AppResult<ProjectRecord> {
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_insert_project", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_insert_project")?;
 
         let dup_exists: bool = tx
             .query_row(
@@ -920,6 +920,12 @@ impl StoragePort for SqliteStorage {
         ttl_seconds: i64,
         now_utc: &str,
     ) -> AppResult<i64> {
+        if resource_key == SINGLETON_LOCK_KEY {
+            return Err(AppError::Conflict {
+                kind: "SINGLETON_LOCK_PROTECTED".to_string(),
+                message: "use claim_singleton_lock for system:engine:singleton".to_string(),
+            });
+        }
         let now_ts = UtcTimestamp::parse_rfc3339(now_utc).unwrap_or_else(|_| UtcTimestamp::now());
         let expires_at = UtcTimestamp::from_datetime(
             now_ts.as_datetime() + Duration::seconds(ttl_seconds.max(1)),
@@ -927,9 +933,7 @@ impl StoragePort for SqliteStorage {
         .to_rfc3339_utc();
 
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_acquire_lock", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_acquire_lock")?;
 
         let existing: Option<(String, i64, String)> = tx
             .query_row(
@@ -996,6 +1000,13 @@ impl StoragePort for SqliteStorage {
     }
 
     fn release_execution_lock(&self, resource_key: &str, owner_id: &str) -> AppResult<()> {
+        if resource_key == SINGLETON_LOCK_KEY {
+            return Err(AppError::Conflict {
+                kind: "SINGLETON_LOCK_PROTECTED".to_string(),
+                message: "use release_singleton_lock_in_place for system:engine:singleton"
+                    .to_string(),
+            });
+        }
         self.in_immediate_transaction("release_execution_lock", |tx| {
             tx.execute(
                 "DELETE FROM execution_locks WHERE resource_key = ?1 AND owner_id = ?2",
@@ -1329,6 +1340,289 @@ impl StoragePort for SqliteStorage {
 
     fn get_execution_lock_info(&self, resource_key: &str) -> AppResult<Option<ExecutionLockInfo>> {
         self.get_execution_lock_info_impl(resource_key)
+    }
+
+    fn list_execution_locks(&self) -> AppResult<Vec<ExecutionLockInfo>> {
+        let conn = self.open_connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT resource_key, owner_id, fencing_token, heartbeat_at, expires_at
+                 FROM execution_locks ORDER BY resource_key ASC",
+            )
+            .map_err(|e| map_sql_err("prepare_list_execution_locks", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ExecutionLockInfo {
+                    resource_key: r.get(0)?,
+                    owner_id: r.get(1)?,
+                    fencing_token: r.get(2)?,
+                    heartbeat_at: r.get(3)?,
+                    expires_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| map_sql_err("query_list_execution_locks", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sql_err("collect_execution_locks", e))?;
+        Ok(rows)
+    }
+
+    fn renew_execution_lock(
+        &self,
+        resource_key: &str,
+        owner_id: &str,
+        expected_fencing_token: i64,
+        ttl_seconds: i64,
+        now_utc: &str,
+    ) -> AppResult<RenewedLockInfo> {
+        let now_ts = UtcTimestamp::parse_rfc3339(now_utc).map_err(|err| AppError::Conflict {
+            kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+            message: format!("invalid renewal timestamp '{now_utc}': {err}"),
+        })?;
+        let new_expires_at = UtcTimestamp::from_datetime(
+            now_ts.as_datetime() + Duration::seconds(ttl_seconds.max(1)),
+        )
+        .to_rfc3339_utc();
+
+        let mut conn = self.open_connection()?;
+        let tx = if resource_key == SINGLETON_LOCK_KEY {
+            conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| map_sql_err("begin_renew_execution_lock", e))?
+        } else {
+            self.begin_fenced_immediate_tx(&mut conn, "begin_renew_execution_lock")?
+        };
+
+        let existing: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT owner_id, fencing_token, expires_at FROM execution_locks WHERE resource_key = ?1",
+                params![resource_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| map_sql_err("query_renew_execution_lock", e))?;
+
+        let (cur_owner, cur_token, cur_expires) = existing.ok_or_else(|| AppError::Conflict {
+            kind: "STALE_FENCING_TOKEN".to_string(),
+            message: format!("execution lock '{resource_key}' missing on renewal"),
+        })?;
+
+        let parsed_exp =
+            UtcTimestamp::parse_rfc3339(&cur_expires).map_err(|_| AppError::Conflict {
+                kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+                message: format!(
+                    "execution lock '{resource_key}' has malformed expires_at '{cur_expires}'"
+                ),
+            })?;
+
+        if cur_owner != owner_id || cur_token != expected_fencing_token {
+            return Err(AppError::Conflict {
+                kind: "STALE_FENCING_TOKEN".to_string(),
+                message: format!(
+                    "renewal rejected for '{resource_key}': expected '{owner_id}' token {expected_fencing_token}, found '{cur_owner}' token {cur_token}"
+                ),
+            });
+        }
+
+        if parsed_exp < now_ts {
+            return Err(AppError::Conflict {
+                kind: "LOCK_EXPIRED".to_string(),
+                message: format!(
+                    "execution lock '{resource_key}' expired at '{cur_expires}' before renewal at '{now_utc}'"
+                ),
+            });
+        }
+
+        let updated = tx
+            .execute(
+                "UPDATE execution_locks
+                 SET heartbeat_at = ?1, expires_at = ?2
+                 WHERE resource_key = ?3 AND owner_id = ?4 AND fencing_token = ?5",
+                params![
+                    now_utc,
+                    new_expires_at,
+                    resource_key,
+                    owner_id,
+                    expected_fencing_token
+                ],
+            )
+            .map_err(|e| map_sql_err("update_renew_execution_lock", e))?;
+
+        if updated != 1 {
+            return Err(AppError::Conflict {
+                kind: "STALE_FENCING_TOKEN".to_string(),
+                message: format!("CAS update failed during renewal for '{resource_key}'"),
+            });
+        }
+
+        tx.commit()
+            .map_err(|e| map_sql_err("commit_renew_execution_lock", e))?;
+
+        Ok(RenewedLockInfo {
+            resource_key: resource_key.to_string(),
+            owner_id: owner_id.to_string(),
+            fencing_token: expected_fencing_token,
+            heartbeat_at: now_utc.to_string(),
+            expires_at: new_expires_at,
+        })
+    }
+
+    fn claim_singleton_lock(
+        &self,
+        new_owner_id: &str,
+        ttl_seconds: i64,
+        now_utc: &str,
+        dead_owner_proof: Option<&VerifiedDeadOwnerProof>,
+    ) -> AppResult<i64> {
+        let now_ts = UtcTimestamp::parse_rfc3339(now_utc).map_err(|err| AppError::Conflict {
+            kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+            message: format!("invalid claim timestamp '{now_utc}': {err}"),
+        })?;
+        if new_owner_id.starts_with(SINGLETON_RELEASED_OWNER_PREFIX)
+            || new_owner_id.trim().is_empty()
+        {
+            return Err(AppError::Conflict {
+                kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+                message: "invalid new singleton owner_id".to_string(),
+            });
+        }
+        let expires_at = UtcTimestamp::from_datetime(
+            now_ts.as_datetime() + Duration::seconds(ttl_seconds.max(1)),
+        )
+        .to_rfc3339_utc();
+
+        let mut conn = self.open_connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sql_err("begin_claim_singleton_lock", e))?;
+
+        let existing: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT owner_id, fencing_token, expires_at FROM execution_locks WHERE resource_key = ?1",
+                params![SINGLETON_LOCK_KEY],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| map_sql_err("query_claim_singleton_lock", e))?;
+
+        let next_token = match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO execution_locks (
+                        resource_key, project_id, owner_id, fencing_token,
+                        heartbeat_at, expires_at, acquired_at
+                     ) VALUES (?1, NULL, ?2, 1, ?3, ?4, ?3)",
+                    params![SINGLETON_LOCK_KEY, new_owner_id, now_utc, expires_at],
+                )
+                .map_err(|e| map_sql_err("insert_singleton_lock", e))?;
+                1
+            }
+            Some((cur_owner, cur_token, cur_expires)) => {
+                UtcTimestamp::parse_rfc3339(&cur_expires).map_err(|_| AppError::Conflict {
+                    kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+                    message: format!("singleton lock expires_at '{cur_expires}' is malformed"),
+                })?;
+
+                if !cur_owner.starts_with(SINGLETON_RELEASED_OWNER_PREFIX) {
+                    let proof = dead_owner_proof.ok_or_else(|| AppError::Conflict {
+                        kind: "LOCK_CONFLICT".to_string(),
+                        message: format!(
+                            "singleton lock is held by unreleased owner '{cur_owner}' without verified dead-owner proof"
+                        ),
+                    })?;
+                    if proof.resource_key() != SINGLETON_LOCK_KEY
+                        || proof.expected_owner_id() != cur_owner
+                        || proof.expected_fencing_token() != cur_token
+                    {
+                        return Err(AppError::Conflict {
+                            kind: "STALE_FENCING_TOKEN".to_string(),
+                            message: format!(
+                                "dead-owner proof mismatch for singleton: proof ({}, '{}', {}), db ('{}', {})",
+                                proof.resource_key(),
+                                proof.expected_owner_id(),
+                                proof.expected_fencing_token(),
+                                cur_owner,
+                                cur_token
+                            ),
+                        });
+                    }
+                }
+
+                let next = cur_token + 1;
+                let updated = tx
+                    .execute(
+                        "UPDATE execution_locks
+                         SET project_id = NULL, owner_id = ?1, fencing_token = ?2,
+                             heartbeat_at = ?3, expires_at = ?4, acquired_at = ?3
+                         WHERE resource_key = ?5 AND owner_id = ?6 AND fencing_token = ?7",
+                        params![
+                            new_owner_id,
+                            next,
+                            now_utc,
+                            expires_at,
+                            SINGLETON_LOCK_KEY,
+                            cur_owner,
+                            cur_token
+                        ],
+                    )
+                    .map_err(|e| map_sql_err("cas_update_singleton_lock", e))?;
+
+                if updated != 1 {
+                    return Err(AppError::Conflict {
+                        kind: "STALE_FENCING_TOKEN".to_string(),
+                        message: "singleton CAS update lost concurrent race".to_string(),
+                    });
+                }
+                next
+            }
+        };
+
+        tx.commit()
+            .map_err(|e| map_sql_err("commit_claim_singleton_lock", e))?;
+        Ok(next_token)
+    }
+
+    fn release_singleton_lock_in_place(
+        &self,
+        owner_id: &str,
+        expected_fencing_token: i64,
+        now_utc: &str,
+    ) -> AppResult<()> {
+        UtcTimestamp::parse_rfc3339(now_utc).map_err(|err| AppError::Conflict {
+            kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+            message: format!("invalid release timestamp '{now_utc}': {err}"),
+        })?;
+        let released_owner = format!("{SINGLETON_RELEASED_OWNER_PREFIX}{owner_id}");
+        let mut conn = self.open_connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sql_err("begin_release_singleton_lock_in_place", e))?;
+
+        let updated = tx
+            .execute(
+                "UPDATE execution_locks
+                 SET owner_id = ?1, heartbeat_at = ?2, expires_at = '1970-01-01T00:00:00Z'
+                 WHERE resource_key = ?3 AND owner_id = ?4 AND fencing_token = ?5",
+                params![
+                    released_owner,
+                    now_utc,
+                    SINGLETON_LOCK_KEY,
+                    owner_id,
+                    expected_fencing_token
+                ],
+            )
+            .map_err(|e| map_sql_err("update_release_singleton_lock_in_place", e))?;
+
+        if updated != 1 {
+            return Err(AppError::Conflict {
+                kind: "STALE_FENCING_TOKEN".to_string(),
+                message: format!(
+                    "in-place singleton release rejected: owner '{owner_id}' token {expected_fencing_token} no longer owns lock"
+                ),
+            });
+        }
+
+        tx.commit()
+            .map_err(|e| map_sql_err("commit_release_singleton_lock_in_place", e))?;
+        Ok(())
     }
 
     fn insert_graph_run(&self, row: &NewGraphRunRow) -> AppResult<GraphRunSummary> {

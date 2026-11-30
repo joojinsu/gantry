@@ -11,7 +11,7 @@ use gantry_domain::{
 };
 use gantry_graph::GraphRunUsage;
 use gantry_loop::RetrySafetyDecision;
-use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Row};
 use serde_json::Value;
 
 use crate::sqlite::{map_sql_err, SqliteStorage};
@@ -367,9 +367,7 @@ impl SqliteStorage {
 
     pub(crate) fn insert_task_impl(&self, row: &NewTaskRow) -> AppResult<TaskRecord> {
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_insert_task", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_insert_task")?;
 
         let dup_seq: i64 = tx
             .query_row(
@@ -636,9 +634,7 @@ impl SqliteStorage {
         now_utc: &str,
     ) -> AppResult<Vec<TaskRecord>> {
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_reorder_tasks", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_reorder_tasks")?;
 
         let n = tx
             .execute(
@@ -773,9 +769,7 @@ impl SqliteStorage {
         row: &NewTaskAttemptRow,
     ) -> AppResult<TaskAttemptRecord> {
         let mut conn = self.open_connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sql_err("begin_insert_task_attempt", e))?;
+        let tx = self.begin_fenced_immediate_tx(&mut conn, "begin_insert_task_attempt")?;
 
         let active_count: i64 = tx
             .query_row(
