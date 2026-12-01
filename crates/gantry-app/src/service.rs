@@ -418,6 +418,7 @@ pub struct PlatformApp {
     pub(crate) tool_executor: Option<Arc<dyn ToolExecutorPort>>,
     pub(crate) agent_provider: Option<Arc<dyn AgentProviderPort>>,
     product_version: String,
+    execution_mode: String,
 }
 
 impl PlatformApp {
@@ -429,6 +430,7 @@ impl PlatformApp {
             tool_executor: None,
             agent_provider: None,
             product_version: env!("CARGO_PKG_VERSION").to_string(),
+            execution_mode: "EmbeddedLibrary (Hybrid Seam Ready)".to_string(),
         }
     }
 
@@ -447,7 +449,16 @@ impl PlatformApp {
             tool_executor: Some(tool_executor),
             agent_provider: Some(agent_provider),
             product_version: env!("CARGO_PKG_VERSION").to_string(),
+            execution_mode: "EmbeddedLibrary (Hybrid Seam Ready)".to_string(),
         }
+    }
+
+    pub fn with_execution_mode(mut self, execution_mode: impl Into<String>) -> Self {
+        let mode = execution_mode.into();
+        if !mode.trim().is_empty() {
+            self.execution_mode = mode;
+        }
+        self
     }
 
     pub fn with_validator(mut self, validator: Arc<dyn ValidatorPort>) -> Self {
@@ -472,6 +483,7 @@ impl PlatformApp {
             tool_executor: None,
             agent_provider: None,
             product_version: version.into(),
+            execution_mode: "EmbeddedLibrary (Hybrid Seam Ready)".to_string(),
         }
     }
 
@@ -1482,7 +1494,7 @@ impl PlatformApi for PlatformApp {
             product_name: "Gantry Engineering Platform".to_string(),
             version: self.product_version.clone(),
             package_prefix: "gantry-".to_string(),
-            execution_mode: "EmbeddedLibrary (Hybrid Seam Ready)".to_string(),
+            execution_mode: self.execution_mode.clone(),
             architecture_layers: vec![
                 "Project Harness (gantry-harness)".to_string(),
                 "Engineering Loop (gantry-loop)".to_string(),

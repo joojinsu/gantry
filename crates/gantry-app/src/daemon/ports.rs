@@ -98,6 +98,7 @@ pub struct DaemonBootContext {
 /// Control handle exposed by the daemon runtime to the transport serving layer (Phase B-2).
 pub trait DaemonControlHandle: Send + Sync {
     fn state(&self) -> crate::daemon::DaemonState;
+    fn shutdown_phase(&self) -> crate::daemon::ShutdownPhase;
     fn instance_id(&self) -> &str;
     fn profile_hash(&self) -> &str;
     fn singleton_fencing_token(&self) -> i64;
@@ -106,6 +107,12 @@ pub trait DaemonControlHandle: Send + Sync {
     fn record_client_connected(&self) -> usize;
     fn record_client_disconnected(&self) -> usize;
     fn record_engine_activity(&self);
+    fn try_admit_work(&self) -> AppResult<crate::daemon::WorkAdmissionGuard>;
+    /// Submits or coalesces a canonical shutdown request without performing blocking cleanup inline.
+    ///
+    /// Returns `Ok(ShutdownOutcome::RequestAccepted)` when queued or coalesced; `DrainCompleted`
+    /// and `StoppedCleanly` are reached only later inside the daemon lifecycle loop after
+    /// quiescence and canonical cleanup succeed.
     fn request_shutdown(
         &self,
         mode: crate::daemon::ShutdownMode,

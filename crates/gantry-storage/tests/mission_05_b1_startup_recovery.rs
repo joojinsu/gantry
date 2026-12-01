@@ -374,14 +374,15 @@ fn group_f_option_2a_unexpired_non_singleton_fails_closed_and_expired_recovers()
         MissionStatus::Paused
     );
 
-    // G03: Default RefuseIfBusy succeeds cleanly while WaitingApproval & Paused remain persisted
+    // G03: Default RefuseIfBusy accepts shutdown cleanly while WaitingApproval & Paused remain persisted
     let outcome = sess
         .control_handle()
         .unwrap()
         .request_shutdown(ShutdownMode::RefuseIfBusy)
         .expect("G03 shutdown preserves WaitingApproval/Paused");
-    assert_eq!(outcome, gantry_app::ShutdownOutcome::StoppedCleanly);
+    assert_eq!(outcome, gantry_app::ShutdownOutcome::RequestAccepted);
     assert_eq!(sess.run_until_stopped(None), DaemonState::Stopped);
+    assert!(sess.cleanup_errors().is_empty());
 
     // Verify Paused & WaitingApproval intact after shutdown
     let row_status: String = st_running
