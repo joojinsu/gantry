@@ -8,7 +8,7 @@ use gantry_adapters::{
     current_process_started_at_unix_ms, BuiltinToolExecutor, LocalFilesystemAdapter,
     MockAgentProvider, ProfileIdentity, WindowsOsSingletonAdapter,
 };
-use gantry_app::daemon::{ExternalStopSignal, SeedRuntimeFn};
+use gantry_app::daemon::{project_safe_error, ExternalStopSignal, SeedRuntimeFn};
 use gantry_app::{
     AppResult, DaemonConfig, DaemonMode, DaemonState, NoopTransportHook, OwnedDaemonSession,
     PlatformApi, PlatformApp, ProfileIdentityRef, StoragePort, SystemClock,
@@ -92,34 +92,68 @@ fn project_cleanup_error_category(raw: &str) -> &'static str {
     } else if raw.contains("heartbeat") || raw.contains("fencing") || raw.contains("STALE") {
         "heartbeat_or_fencing_lost"
     } else {
-        "canonical_cleanup_failed"
+        "OTHER"
     }
+}
+
+fn build_boot_failure_stderr_json(
+    event: &'static str,
+    stage: &'static str,
+    state: DaemonState,
+    err: &gantry_app::AppError,
+    cleanup_errors: &[String],
+) -> serde_json::Value {
+    let safe = project_safe_error(err);
+    let cleanup_categories: Vec<&'static str> = cleanup_errors
+        .iter()
+        .map(|e| project_cleanup_error_category(e))
+        .collect();
+    serde_json::json!({
+        "event": event,
+        "stage": stage,
+        "state": format!("{state:?}"),
+        "error_category": safe.error_category,
+        "error_code": safe.error_code,
+        "summary": safe.summary,
+        "cleanup_error_count": cleanup_errors.len(),
+        "cleanup_error_categories": cleanup_categories,
+    })
+}
+
+fn emit_boot_failure_stderr_json(
+    event: &'static str,
+    stage: &'static str,
+    state: DaemonState,
+    err: &gantry_app::AppError,
+    cleanup_errors: &[String],
+) {
+    let payload = build_boot_failure_stderr_json(event, stage, state, err, cleanup_errors);
+    let _ = writeln!(std::io::stderr(), "{payload}");
+    let _ = std::io::stderr().flush();
 }
 
 fn run_daemon(args: DaemonCliArgs) -> u8 {
     let identity = match ProfileIdentity::resolve(args.db, args.profile.as_deref()) {
         Ok(id) => id,
         Err(err) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "{}",
-                serde_json::json!({
-                    "event": "daemon_failed_closed",
-                    "error": err,
-                })
+            emit_boot_failure_stderr_json(
+                "daemon_failed_closed",
+                "profile_resolve",
+                DaemonState::FailedClosed,
+                &err,
+                &[],
             );
             return err.exit_code();
         }
     };
 
     if let Err(err) = install_console_ctrl_handler() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "{}",
-            serde_json::json!({
-                "event": "daemon_failed_closed",
-                "error": err,
-            })
+        emit_boot_failure_stderr_json(
+            "daemon_failed_closed",
+            "console_handler",
+            DaemonState::FailedClosed,
+            &err,
+            &[],
         );
         return err.exit_code();
     }
@@ -128,13 +162,12 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
     let started_at_unix_ms = match current_process_started_at_unix_ms() {
         Ok(ts) => ts,
         Err(err) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "{}",
-                serde_json::json!({
-                    "event": "daemon_failed_closed",
-                    "error": err,
-                })
+            emit_boot_failure_stderr_json(
+                "daemon_failed_closed",
+                "process_start_time",
+                DaemonState::FailedClosed,
+                &err,
+                &[],
             );
             return err.exit_code();
         }
@@ -214,15 +247,12 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
     ) {
         Ok(sess) => sess,
         Err(fail) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "{}",
-                serde_json::json!({
-                    "event": "daemon_boot_aborted",
-                    "state": format!("{:?}", fail.state),
-                    "error": fail.error,
-                    "cleanup_errors": fail.cleanup_errors,
-                })
+            emit_boot_failure_stderr_json(
+                "daemon_boot_aborted",
+                "session_boot",
+                fail.state,
+                &fail.error,
+                &fail.cleanup_errors,
             );
             return fail.error.exit_code();
         }
@@ -297,4 +327,110 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
 fn main() -> ExitCode {
     let args = DaemonCliArgs::parse();
     ExitCode::from(run_daemon(args))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use gantry_app::AppError;
+
+    use super::*;
+
+    fn allowed_boot_stderr_keys() -> BTreeSet<&'static str> {
+        [
+            "event",
+            "stage",
+            "state",
+            "error_category",
+            "error_code",
+            "summary",
+            "cleanup_error_count",
+            "cleanup_error_categories",
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn reaud04_boot_failure_stderr_json_allowlist_and_secret_redaction() {
+        let sensitive = "C:\\Users\\alice\\runtime.db SELECT * FROM execution_locks daemon:secret:pid:4242:ts:99 BAD!!";
+        let stages = [
+            (
+                "daemon_failed_closed",
+                "profile_resolve",
+                DaemonState::FailedClosed,
+                AppError::Configuration {
+                    message: format!("invalid profile at {sensitive}"),
+                },
+                vec![],
+                "configuration",
+                "CONFIGURATION_ERROR",
+            ),
+            (
+                "daemon_failed_closed",
+                "console_handler",
+                DaemonState::FailedClosed,
+                AppError::Configuration {
+                    message: format!("SetConsoleCtrlHandler failed: {sensitive}"),
+                },
+                vec![],
+                "configuration",
+                "CONFIGURATION_ERROR",
+            ),
+            (
+                "daemon_failed_closed",
+                "process_start_time",
+                DaemonState::FailedClosed,
+                AppError::Configuration {
+                    message: format!("GetProcessTimes failed: {sensitive}"),
+                },
+                vec![],
+                "configuration",
+                "CONFIGURATION_ERROR",
+            ),
+            (
+                "daemon_boot_aborted",
+                "session_boot",
+                DaemonState::FailedClosed,
+                AppError::Conflict {
+                    kind: "SINGLETON_OWNER_ALIVE".to_string(),
+                    message: format!("alive owner {sensitive}"),
+                },
+                vec![
+                    format!("db singleton in-place release failed: {sensitive}"),
+                    format!("unexpected cleanup failure at {sensitive}"),
+                ],
+                "conflict",
+                "SINGLETON_OWNER_ALIVE",
+            ),
+        ];
+
+        let allow = allowed_boot_stderr_keys();
+        for (event, stage, state, err, cleanup, exp_cat, exp_code) in &stages {
+            let val = build_boot_failure_stderr_json(event, stage, *state, err, cleanup);
+            let obj = val.as_object().expect("stderr json must be object");
+            let keys: BTreeSet<&str> = obj.keys().map(|k| k.as_str()).collect();
+            assert_eq!(keys, allow, "stage={stage}");
+            assert_eq!(obj["event"], *event);
+            assert_eq!(obj["stage"], *stage);
+            assert_eq!(obj["state"], format!("{state:?}"));
+            assert_eq!(obj["error_category"], *exp_cat);
+            assert_eq!(obj["error_code"], *exp_code);
+            assert_eq!(obj["cleanup_error_count"], cleanup.len());
+
+            let serialized = serde_json::to_string(&val).unwrap();
+            assert!(!serialized.contains("runtime.db"), "{serialized}");
+            assert!(!serialized.contains("C:\\Users"), "{serialized}");
+            assert!(!serialized.contains("SELECT"), "{serialized}");
+            assert!(!serialized.contains("pid:4242"), "{serialized}");
+            assert!(!serialized.contains("BAD!!"), "{serialized}");
+        }
+
+        // Verify uncategorized cleanup error maps strictly to "OTHER".
+        assert_eq!(
+            project_cleanup_error_category("arbitrary internal failure at C:\\secret\\runtime.db"),
+            "OTHER"
+        );
+    }
 }

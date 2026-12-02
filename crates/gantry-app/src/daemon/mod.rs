@@ -218,6 +218,14 @@ pub struct RuntimeDiagnostic {
     pub superseded_by_drain: bool,
 }
 
+/// Safe, bounded, secret-free error projection shared by runtime diagnostics and daemon boot stderr output.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SafeErrorProjection {
+    pub error_category: &'static str,
+    pub error_code: String,
+    pub summary: String,
+}
+
 fn is_expected_busy_error(err: &AppError) -> bool {
     matches!(
         err,
@@ -226,24 +234,49 @@ fn is_expected_busy_error(err: &AppError) -> bool {
     )
 }
 
-fn project_safe_error(err: &AppError) -> (&'static str, String, String) {
-    match err {
-        AppError::Storage { operation, .. } => (
-            "storage",
-            operation.clone(),
-            format!("storage error during {operation}"),
-        ),
-        AppError::Conflict { kind, .. } => ("conflict", kind.clone(), format!("conflict: {kind}")),
-        AppError::Filesystem { operation, .. } => (
-            "filesystem",
-            operation.clone(),
-            format!("filesystem error during {operation}"),
-        ),
-        AppError::PolicyViolation { rule, .. } => (
-            "policy_violation",
-            rule.clone(),
-            format!("policy violation: {rule}"),
-        ),
+fn is_fatal_singleton_fencing_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::Conflict { kind, .. }
+            if kind == "STALE_SINGLETON_FENCING" || kind == "LOCK_OWNERSHIP_UNCERTAIN"
+    )
+}
+
+fn sanitize_safe_error_code(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        raw.to_string()
+    } else {
+        "UNSPECIFIED_CODE".to_string()
+    }
+}
+
+pub fn project_safe_error(err: &AppError) -> SafeErrorProjection {
+    let (error_category, error_code, summary) = match err {
+        AppError::Storage { operation, .. } => {
+            let code = sanitize_safe_error_code(operation);
+            let summary = format!("storage error during {code}");
+            ("storage", code, summary)
+        }
+        AppError::Conflict { kind, .. } => {
+            let code = sanitize_safe_error_code(kind);
+            let summary = format!("conflict: {code}");
+            ("conflict", code, summary)
+        }
+        AppError::Filesystem { operation, .. } => {
+            let code = sanitize_safe_error_code(operation);
+            let summary = format!("filesystem error during {code}");
+            ("filesystem", code, summary)
+        }
+        AppError::PolicyViolation { rule, .. } => {
+            let code = sanitize_safe_error_code(rule);
+            let summary = format!("policy violation: {code}");
+            ("policy_violation", code, summary)
+        }
         AppError::Domain { .. } => (
             "domain",
             "DOMAIN_ERROR".to_string(),
@@ -264,11 +297,16 @@ fn project_safe_error(err: &AppError) -> (&'static str, String, String) {
             "CONFIGURATION_ERROR".to_string(),
             "configuration error".to_string(),
         ),
-        AppError::NotFound { entity, .. } => (
-            "not_found",
-            entity.clone(),
-            format!("entity not found: {entity}"),
-        ),
+        AppError::NotFound { entity, .. } => {
+            let code = sanitize_safe_error_code(entity);
+            let summary = format!("entity not found: {code}");
+            ("not_found", code, summary)
+        }
+    };
+    SafeErrorProjection {
+        error_category,
+        error_code,
+        summary,
     }
 }
 
@@ -324,12 +362,50 @@ impl AdmissionState {
     }
 }
 
+const OWNERSHIP_GATE_POISONED_CODE: &str = "OWNERSHIP_GATE_MUTEX_POISONED";
+const OWNERSHIP_GATE_POISONED_REASON: &str =
+    "ownership_gate mutex poisoned; fencing ownership uncertain";
+const POST_RELEASE_FATAL_FENCING_CODE: &str = "POST_RELEASE_FATAL_FENCING";
+const CONTROL_CHANNEL_DISCONNECTED_CODE: &str = "CONTROL_CHANNEL_DISCONNECTED";
+const MAX_POST_RELEASE_FATAL_REASONS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DbReleaseGatePhase {
+    #[default]
+    Open,
+    Releasing,
+    Sealed,
+}
+
+#[derive(Debug, Clone, Default)]
+struct OwnershipGateState {
+    fatal_reason: Option<String>,
+    /// True once DB release authorization has been linearized (`Releasing` or `Sealed`).
+    /// Read by `signal_fatal_fencing()` and `observe_fatal_events_during_cleanup()`.
+    db_release_sealed: bool,
+    phase: DbReleaseGatePhase,
+    post_release_fatal_reasons: Vec<String>,
+}
+
+impl OwnershipGateState {
+    fn record_post_release_reason(&mut self, reason: String) {
+        if self.post_release_fatal_reasons.iter().any(|r| r == &reason) {
+            return;
+        }
+        if self.post_release_fatal_reasons.len() >= MAX_POST_RELEASE_FATAL_REASONS {
+            self.post_release_fatal_reasons.remove(0);
+        }
+        self.post_release_fatal_reasons.push(reason);
+    }
+}
+
 struct SharedControlState {
     instance_id: String,
     profile_hash: String,
     fencing_token: i64,
     owner_id: String,
     admission: Mutex<AdmissionState>,
+    ownership_gate: Mutex<OwnershipGateState>,
     connected_clients: AtomicUsize,
     last_activity_utc: Mutex<UtcTimestamp>,
     early_shutdown_requested: AtomicBool,
@@ -413,10 +489,106 @@ impl DaemonControlRef {
     }
 
     pub fn signal_fatal_fencing(&self, reason: impl Into<String>) {
-        let _ = self
-            .inner
-            .control_tx
-            .send(DaemonControlEvent::FatalStorageFencing(reason.into()));
+        enum SignalGateOutcome {
+            RecordedOpen,
+            RecordedDuringRelease,
+            RecordedPostSeal,
+            Poisoned,
+        }
+
+        let reason_str = reason.into();
+        let outcome = match self.inner.ownership_gate.lock() {
+            Ok(mut gate) => {
+                if !gate.db_release_sealed && gate.phase == DbReleaseGatePhase::Open {
+                    if gate.fatal_reason.is_none() {
+                        gate.fatal_reason = Some(reason_str.clone());
+                    }
+                    SignalGateOutcome::RecordedOpen
+                } else if gate.phase == DbReleaseGatePhase::Releasing {
+                    gate.record_post_release_reason(reason_str.clone());
+                    SignalGateOutcome::RecordedDuringRelease
+                } else {
+                    gate.record_post_release_reason(reason_str.clone());
+                    SignalGateOutcome::RecordedPostSeal
+                }
+            }
+            Err(_) => SignalGateOutcome::Poisoned,
+        };
+
+        match outcome {
+            SignalGateOutcome::RecordedOpen => {
+                if self
+                    .inner
+                    .control_tx
+                    .send(DaemonControlEvent::FatalStorageFencing(reason_str))
+                    .is_err()
+                {
+                    self.record_runtime_diagnostic(
+                        "signal_fatal_fencing.channel_disconnected",
+                        &AppError::Conflict {
+                            kind: CONTROL_CHANNEL_DISCONNECTED_CODE.to_string(),
+                            message: "control channel send failed after fatal gate record"
+                                .to_string(),
+                        },
+                        false,
+                    );
+                }
+            }
+            SignalGateOutcome::RecordedDuringRelease => {
+                self.record_runtime_diagnostic(
+                    "signal_fatal_fencing.during_release",
+                    &AppError::Conflict {
+                        kind: POST_RELEASE_FATAL_FENCING_CODE.to_string(),
+                        message: "fatal singleton fencing signaled while DB release was in flight"
+                            .to_string(),
+                    },
+                    false,
+                );
+            }
+            SignalGateOutcome::RecordedPostSeal => {
+                self.record_runtime_diagnostic(
+                    "signal_fatal_fencing.post_release",
+                    &AppError::Conflict {
+                        kind: POST_RELEASE_FATAL_FENCING_CODE.to_string(),
+                        message: "fatal singleton fencing signaled after DB release gate sealed"
+                            .to_string(),
+                    },
+                    false,
+                );
+            }
+            SignalGateOutcome::Poisoned => {
+                self.record_runtime_diagnostic(
+                    "signal_fatal_fencing.gate_poisoned",
+                    &AppError::Conflict {
+                        kind: OWNERSHIP_GATE_POISONED_CODE.to_string(),
+                        message: "ownership gate mutex poisoned".to_string(),
+                    },
+                    false,
+                );
+                let _ = self
+                    .inner
+                    .control_tx
+                    .send(DaemonControlEvent::FatalStorageFencing(
+                        OWNERSHIP_GATE_POISONED_REASON.to_string(),
+                    ));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn ownership_gate_phase_for_test(&self) -> Result<(DbReleaseGatePhase, bool), ()> {
+        match self.inner.ownership_gate.lock() {
+            Ok(gate) => Ok((gate.phase, gate.db_release_sealed)),
+            Err(_) => Err(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn post_release_fatal_reasons_for_test(&self) -> Result<Vec<String>, ()> {
+        match self.inner.ownership_gate.lock() {
+            Ok(gate) => Ok(gate.post_release_fatal_reasons.clone()),
+            Err(_) => Err(()),
+        }
     }
 
     pub fn request_early_or_runtime_shutdown(&self, mode: ShutdownMode) {
@@ -484,7 +656,11 @@ impl DaemonControlRef {
         if is_expected_busy_error(err) {
             return;
         }
-        let (error_category, error_code, summary) = project_safe_error(err);
+        let SafeErrorProjection {
+            error_category,
+            error_code,
+            summary,
+        } = project_safe_error(err);
         let occurred_at = self.inner.clock.now_utc().to_rfc3339_utc();
         let mut guard = self
             .inner
@@ -560,7 +736,7 @@ impl DaemonControlRef {
             }
             let expires_at = UtcTimestamp::parse_rfc3339(&lock.expires_at).map_err(|err| {
                 AppError::Conflict {
-                    kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+                    kind: "MALFORMED_EXECUTION_LOCK".to_string(),
                     message: format!(
                         "cannot prove quiescence for lock '{}' with malformed expires_at '{}': {err}",
                         lock.resource_key, lock.expires_at
@@ -742,13 +918,26 @@ impl DaemonControlHandle for DaemonControlRef {
                 }
 
                 // Check durable locks outside the admission mutex before closing admission.
-                if let Err(reason) = self.check_quiescent_db_locks()? {
-                    return Err(AppError::Conflict {
-                        kind: "ENGINE_BUSY_ACTIVE_WORK".to_string(),
-                        message: format!(
-                            "refusing daemon shutdown while active work exists: {reason}"
-                        ),
-                    });
+                match self.check_quiescent_db_locks() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(reason)) => {
+                        return Err(AppError::Conflict {
+                            kind: "ENGINE_BUSY_ACTIVE_WORK".to_string(),
+                            message: format!(
+                                "refusing daemon shutdown while active work exists: {reason}"
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        if is_fatal_singleton_fencing_error(&err) {
+                            let safe = project_safe_error(&err);
+                            self.signal_fatal_fencing(format!(
+                                "fatal singleton fencing error during quiescence check: {}",
+                                safe.error_code
+                            ));
+                        }
+                        return Err(err);
+                    }
                 }
 
                 // Re-verify in-memory admission atomically and close the admission gate.
@@ -970,9 +1159,11 @@ pub struct OwnedDaemonSession {
     heartbeat: Option<HeartbeatHandle>,
     control: Option<DaemonControlRef>,
     control_rx: Receiver<DaemonControlEvent>,
+    pending_control_events: VecDeque<DaemonControlEvent>,
     recovery_report: Option<StartupRecoveryReport>,
     cleanup_errors: Vec<String>,
     cleanup_executed: bool,
+    post_release_fatal_observed: bool,
     last_shutdown_outcome: Option<ShutdownOutcome>,
     _not_send_sync: PhantomData<*mut ()>,
 }
@@ -1043,9 +1234,11 @@ impl OwnedDaemonSession {
             heartbeat: None,
             control: None,
             control_rx,
+            pending_control_events: VecDeque::new(),
             recovery_report: None,
             cleanup_errors: Vec::new(),
             cleanup_executed: false,
+            post_release_fatal_observed: false,
             last_shutdown_outcome: None,
             _not_send_sync: PhantomData,
         };
@@ -1168,6 +1361,7 @@ impl OwnedDaemonSession {
                     active_shutdown_mode: None,
                     shutdown_attempt_id: 0,
                 }),
+                ownership_gate: Mutex::new(OwnershipGateState::default()),
                 connected_clients: AtomicUsize::new(0),
                 last_activity_utc: Mutex::new(clock.now_utc()),
                 early_shutdown_requested: AtomicBool::new(false),
@@ -1204,6 +1398,7 @@ impl OwnedDaemonSession {
 
         // Step 9 & 10: Recovering -> Startup Recovery.
         if let Err(err) = control.set_state(DaemonState::Recovering) {
+            session.apply_pre_ready_boot_error(&err);
             session.cleanup_canonical(DaemonState::FailedClosed);
             return Err(BootFailure {
                 state: DaemonState::FailedClosed,
@@ -1219,12 +1414,15 @@ impl OwnedDaemonSession {
                 .load(Ordering::SeqCst)
         {
             session.cleanup_canonical(DaemonState::Stopped);
-            let fail_state = if session.cleanup_errors.is_empty() {
-                let _ = control.set_state(DaemonState::Stopped);
-                DaemonState::Stopped
-            } else {
+            let fail_state = if session.db_ownership == DbSingletonOwnership::LostOrUncertain
+                || session.post_release_fatal_observed
+                || !session.cleanup_errors.is_empty()
+            {
                 let _ = control.set_state(DaemonState::FailedClosed);
                 DaemonState::FailedClosed
+            } else {
+                let _ = control.set_state(DaemonState::Stopped);
+                DaemonState::Stopped
             };
             return Err(BootFailure {
                 state: fail_state,
@@ -1244,6 +1442,7 @@ impl OwnedDaemonSession {
         ) {
             Ok(rep) => rep,
             Err(err) => {
+                session.apply_pre_ready_boot_error(&err);
                 let _ = control.set_state(DaemonState::FailedClosed);
                 session.cleanup_canonical(DaemonState::FailedClosed);
                 return Err(BootFailure {
@@ -1262,12 +1461,15 @@ impl OwnedDaemonSession {
                 .load(Ordering::SeqCst)
         {
             session.cleanup_canonical(DaemonState::Stopped);
-            let fail_state = if session.cleanup_errors.is_empty() {
-                let _ = control.set_state(DaemonState::Stopped);
-                DaemonState::Stopped
-            } else {
+            let fail_state = if session.db_ownership == DbSingletonOwnership::LostOrUncertain
+                || session.post_release_fatal_observed
+                || !session.cleanup_errors.is_empty()
+            {
                 let _ = control.set_state(DaemonState::FailedClosed);
                 DaemonState::FailedClosed
+            } else {
+                let _ = control.set_state(DaemonState::Stopped);
+                DaemonState::Stopped
             };
             return Err(BootFailure {
                 state: fail_state,
@@ -1282,6 +1484,7 @@ impl OwnedDaemonSession {
         // Step 10.5: Idempotent catalog seeding MUST finish BEFORE start_serving and Ready (NB-01).
         if let Some(seed_fn) = seed_runtime {
             if let Err(err) = seed_fn() {
+                session.apply_pre_ready_boot_error(&err);
                 let _ = control.set_state(DaemonState::FailedClosed);
                 session.cleanup_canonical(DaemonState::FailedClosed);
                 return Err(BootFailure {
@@ -1299,12 +1502,15 @@ impl OwnedDaemonSession {
                 .load(Ordering::SeqCst)
         {
             session.cleanup_canonical(DaemonState::Stopped);
-            let fail_state = if session.cleanup_errors.is_empty() {
-                let _ = control.set_state(DaemonState::Stopped);
-                DaemonState::Stopped
-            } else {
+            let fail_state = if session.db_ownership == DbSingletonOwnership::LostOrUncertain
+                || session.post_release_fatal_observed
+                || !session.cleanup_errors.is_empty()
+            {
                 let _ = control.set_state(DaemonState::FailedClosed);
                 DaemonState::FailedClosed
+            } else {
+                let _ = control.set_state(DaemonState::Stopped);
+                DaemonState::Stopped
             };
             return Err(BootFailure {
                 state: fail_state,
@@ -1319,6 +1525,7 @@ impl OwnedDaemonSession {
         // Step 11: Publish readiness metadata & start serving AFTER recovery & seed complete.
         let control_arc: Arc<dyn DaemonControlHandle> = Arc::new(control.clone());
         if let Err(err) = session.transport.start_serving(control_arc) {
+            session.apply_pre_ready_boot_error(&err);
             let _ = control.set_state(DaemonState::FailedClosed);
             session.cleanup_canonical(DaemonState::FailedClosed);
             return Err(BootFailure {
@@ -1330,6 +1537,7 @@ impl OwnedDaemonSession {
 
         // Step 12: Transition Recovering -> Ready.
         if let Err(err) = control.set_state(DaemonState::Ready) {
+            session.apply_pre_ready_boot_error(&err);
             let _ = control.set_state(DaemonState::FailedClosed);
             session.cleanup_canonical(DaemonState::FailedClosed);
             return Err(BootFailure {
@@ -1398,10 +1606,224 @@ impl OwnedDaemonSession {
             .unwrap_or_default()
     }
 
+    fn apply_pre_ready_boot_error(&mut self, err: &AppError) {
+        if is_fatal_singleton_fencing_error(err) {
+            self.db_ownership = DbSingletonOwnership::LostOrUncertain;
+        }
+    }
+
+    fn record_fatal_cleanup_reason(&mut self, reason: String) {
+        if !self.cleanup_errors.iter().any(|e| e == &reason) {
+            self.cleanup_errors.push(reason);
+        }
+        self.db_ownership = DbSingletonOwnership::LostOrUncertain;
+        self.last_shutdown_outcome = None;
+        if let Some(c) = self.control.as_ref() {
+            let _ = c.set_state(DaemonState::FailedClosed);
+        }
+    }
+
+    fn pop_pending_or_channel_fatal_event(&mut self) -> Option<String> {
+        let mut idx = 0usize;
+        while idx < self.pending_control_events.len() {
+            if matches!(
+                self.pending_control_events[idx],
+                DaemonControlEvent::HeartbeatLost(_) | DaemonControlEvent::FatalStorageFencing(_)
+            ) {
+                let ev = self
+                    .pending_control_events
+                    .remove(idx)
+                    .expect("indexed element exists");
+                return match ev {
+                    DaemonControlEvent::HeartbeatLost(r)
+                    | DaemonControlEvent::FatalStorageFencing(r) => Some(r),
+                    DaemonControlEvent::Shutdown(_) => unreachable!(),
+                };
+            }
+            idx += 1;
+        }
+        while let Ok(ev) = self.control_rx.try_recv() {
+            match ev {
+                DaemonControlEvent::HeartbeatLost(reason)
+                | DaemonControlEvent::FatalStorageFencing(reason) => {
+                    return Some(reason);
+                }
+                other => {
+                    self.pending_control_events.push_back(other);
+                }
+            }
+        }
+        if let Some(c) = self.control.as_ref() {
+            match c.inner.ownership_gate.lock() {
+                Ok(gate) => {
+                    if let Some(reason) = gate.fatal_reason.clone() {
+                        return Some(reason);
+                    }
+                }
+                Err(_) => {
+                    c.record_runtime_diagnostic(
+                        "ownership_gate",
+                        &AppError::Conflict {
+                            kind: OWNERSHIP_GATE_POISONED_CODE.to_string(),
+                            message: OWNERSHIP_GATE_POISONED_REASON.to_string(),
+                        },
+                        false,
+                    );
+                    return Some(OWNERSHIP_GATE_POISONED_REASON.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn observe_fatal_events_during_cleanup(&mut self, target_terminal: DaemonState) -> bool {
+        let mut fatal_reasons = Vec::new();
+        let mut kept_pending = VecDeque::with_capacity(self.pending_control_events.len());
+        while let Some(ev) = self.pending_control_events.pop_front() {
+            match ev {
+                DaemonControlEvent::HeartbeatLost(r)
+                | DaemonControlEvent::FatalStorageFencing(r) => fatal_reasons.push(r),
+                other => kept_pending.push_back(other),
+            }
+        }
+        self.pending_control_events = kept_pending;
+        while let Ok(ev) = self.control_rx.try_recv() {
+            match ev {
+                DaemonControlEvent::HeartbeatLost(r)
+                | DaemonControlEvent::FatalStorageFencing(r) => fatal_reasons.push(r),
+                other => self.pending_control_events.push_back(other),
+            }
+        }
+
+        // Compute admission/local eligibility BEFORE locking `ownership_gate` so
+        // `admission` and `ownership_gate` are never acquired together.
+        let allow_db_release = target_terminal == DaemonState::Stopped
+            && self.db_ownership == DbSingletonOwnership::VerifiedOwned;
+        let allow_pre_ready_failed_release = target_terminal == DaemonState::FailedClosed
+            && self.db_ownership == DbSingletonOwnership::VerifiedOwned
+            && matches!(
+                self.control.as_ref().map(DaemonControlRef::current_state),
+                Some(DaemonState::Starting | DaemonState::Recovering | DaemonState::FailedClosed)
+            )
+            && self.cleanup_errors.is_empty();
+        let local_release_eligible = fatal_reasons.is_empty()
+            && self.storage.is_some()
+            && (allow_db_release || allow_pre_ready_failed_release);
+
+        let mut release_authorized = false;
+        let mut poisoned_gate = false;
+        if let Some(c) = self.control.as_ref() {
+            match c.inner.ownership_gate.lock() {
+                Ok(mut gate) => {
+                    if let Some(reason) = gate.fatal_reason.clone() {
+                        gate.db_release_sealed = true;
+                        gate.phase = DbReleaseGatePhase::Sealed;
+                        if !fatal_reasons.iter().any(|r| r == &reason) {
+                            fatal_reasons.push(reason);
+                        }
+                    } else if local_release_eligible
+                        && !gate.db_release_sealed
+                        && gate.phase == DbReleaseGatePhase::Open
+                    {
+                        gate.db_release_sealed = true;
+                        gate.phase = DbReleaseGatePhase::Releasing;
+                        release_authorized = true;
+                    } else {
+                        gate.db_release_sealed = true;
+                        gate.phase = DbReleaseGatePhase::Sealed;
+                    }
+                }
+                Err(_) => {
+                    poisoned_gate = true;
+                }
+            }
+            if poisoned_gate {
+                c.record_runtime_diagnostic(
+                    "ownership_gate",
+                    &AppError::Conflict {
+                        kind: OWNERSHIP_GATE_POISONED_CODE.to_string(),
+                        message: OWNERSHIP_GATE_POISONED_REASON.to_string(),
+                    },
+                    false,
+                );
+                if !fatal_reasons
+                    .iter()
+                    .any(|r| r == OWNERSHIP_GATE_POISONED_REASON)
+                {
+                    fatal_reasons.push(OWNERSHIP_GATE_POISONED_REASON.to_string());
+                }
+            }
+        }
+        for reason in fatal_reasons {
+            self.record_fatal_cleanup_reason(reason);
+        }
+        release_authorized
+    }
+
+    fn finalize_db_release_gate(&mut self, release_res: AppResult<()>) {
+        // DB release actually ran once on StoragePort; honestly mark ownership as NotHeld.
+        self.db_ownership = DbSingletonOwnership::NotHeld;
+        if let Err(err) = release_res {
+            self.cleanup_errors
+                .push(format!("db singleton in-place release failed: {err}"));
+        }
+        if let Some(c) = self.control.clone() {
+            enum PostReleaseGateCheck {
+                Clean,
+                ObservedDuringRelease,
+                Poisoned,
+            }
+            let outcome = match c.inner.ownership_gate.lock() {
+                Ok(mut gate) => {
+                    gate.phase = DbReleaseGatePhase::Sealed;
+                    gate.db_release_sealed = true;
+                    if gate.post_release_fatal_reasons.is_empty() {
+                        PostReleaseGateCheck::Clean
+                    } else {
+                        PostReleaseGateCheck::ObservedDuringRelease
+                    }
+                }
+                Err(_) => PostReleaseGateCheck::Poisoned,
+            };
+            match outcome {
+                PostReleaseGateCheck::Clean => {}
+                PostReleaseGateCheck::ObservedDuringRelease => {
+                    self.post_release_fatal_observed = true;
+                    self.last_shutdown_outcome = None;
+                    let _ = c.set_state(DaemonState::FailedClosed);
+                }
+                PostReleaseGateCheck::Poisoned => {
+                    c.record_runtime_diagnostic(
+                        "ownership_gate",
+                        &AppError::Conflict {
+                            kind: OWNERSHIP_GATE_POISONED_CODE.to_string(),
+                            message: OWNERSHIP_GATE_POISONED_REASON.to_string(),
+                        },
+                        false,
+                    );
+                    if !self
+                        .cleanup_errors
+                        .iter()
+                        .any(|e| e == OWNERSHIP_GATE_POISONED_REASON)
+                    {
+                        self.cleanup_errors
+                            .push(OWNERSHIP_GATE_POISONED_REASON.to_string());
+                    }
+                    self.post_release_fatal_observed = true;
+                    self.last_shutdown_outcome = None;
+                    let _ = c.set_state(DaemonState::FailedClosed);
+                }
+            }
+        }
+    }
+
     /// Evaluates whether an `Auto`-mode daemon has crossed its continuous idle timeout
     /// without connected clients and without non-quiescent engine activity.
     /// Does not keep the daemon resident solely for verified `WaitingApproval` or `Paused` states.
     pub fn check_idle_shutdown(&mut self) -> AppResult<Option<DaemonState>> {
+        if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+            return Ok(Some(fatal_state));
+        }
         if self.config.mode != DaemonMode::Auto {
             return Ok(None);
         }
@@ -1453,18 +1875,25 @@ impl OwnedDaemonSession {
         self.transport.begin_draining();
 
         // Must verify there are no active workers or non-quiescent locks before stopping.
-        match control.check_quiescent() {
+        let quiescence_result = control.check_quiescent();
+        if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+            return Ok(Some(fatal_state));
+        }
+        match quiescence_result {
             Ok(Ok(())) => {
                 control.set_shutdown_phase(ShutdownPhase::DrainCompleted);
                 self.cleanup_canonical(DaemonState::Stopped);
-                if self.cleanup_errors.is_empty() {
-                    control.set_state(DaemonState::Stopped)?;
-                    self.last_shutdown_outcome = Some(ShutdownOutcome::StoppedCleanly);
-                    Ok(Some(DaemonState::Stopped))
-                } else {
+                if self.db_ownership == DbSingletonOwnership::LostOrUncertain
+                    || self.post_release_fatal_observed
+                    || !self.cleanup_errors.is_empty()
+                {
                     let _ = control.set_state(DaemonState::FailedClosed);
                     self.last_shutdown_outcome = None;
                     Ok(Some(DaemonState::FailedClosed))
+                } else {
+                    control.set_state(DaemonState::Stopped)?;
+                    self.last_shutdown_outcome = Some(ShutdownOutcome::StoppedCleanly);
+                    Ok(Some(DaemonState::Stopped))
                 }
             }
             Ok(Err(_)) => {
@@ -1479,24 +1908,49 @@ impl OwnedDaemonSession {
                 }
             }
             Err(err) => {
+                if is_fatal_singleton_fencing_error(&err) {
+                    let safe = project_safe_error(&err);
+                    return Ok(self.handle_fatal_control_event(format!(
+                        "fatal singleton fencing error during quiescence check: {}",
+                        safe.error_code
+                    )));
+                }
                 let outcome =
                     control.rollback_shutdown_if_attempt(attempt_id, ShutdownMode::RefuseIfBusy);
+                let superseded = matches!(outcome, RollbackOutcome::SupersededByDrain { .. });
+                control.record_runtime_diagnostic("check_idle_shutdown", &err, superseded);
                 if matches!(outcome, RollbackOutcome::RolledBackToReady) {
                     self.transport.resume_ready();
                 }
-                let superseded = matches!(outcome, RollbackOutcome::SupersededByDrain { .. });
-                control.record_runtime_diagnostic("check_idle_shutdown", &err, superseded);
+                if let RollbackOutcome::AlreadyTerminal(terminal) = outcome {
+                    return Ok(Some(terminal));
+                }
                 Err(err)
             }
         }
+    }
+
+    fn drain_fatal_control_events_first(&mut self) -> Option<DaemonState> {
+        self.pop_pending_or_channel_fatal_event()
+            .and_then(|reason| self.handle_fatal_control_event(reason))
     }
 
     fn finish_stop_after_quiescence(
         &mut self,
         control: &DaemonControlRef,
     ) -> AppResult<Option<DaemonState>> {
+        if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+            return Ok(Some(fatal_state));
+        }
         control.set_shutdown_phase(ShutdownPhase::DrainCompleted);
         self.cleanup_canonical(DaemonState::Stopped);
+        if self.db_ownership == DbSingletonOwnership::LostOrUncertain
+            || self.post_release_fatal_observed
+        {
+            let _ = control.set_state(DaemonState::FailedClosed);
+            self.last_shutdown_outcome = None;
+            return Ok(Some(DaemonState::FailedClosed));
+        }
         if self.cleanup_errors.is_empty() {
             control.set_state(DaemonState::Stopped)?;
             self.last_shutdown_outcome = Some(ShutdownOutcome::StoppedCleanly);
@@ -1512,17 +1966,15 @@ impl OwnedDaemonSession {
     }
 
     fn handle_fatal_control_event(&mut self, reason: String) -> Option<DaemonState> {
-        self.cleanup_errors.push(reason);
-        self.db_ownership = DbSingletonOwnership::LostOrUncertain;
-        self.last_shutdown_outcome = None;
-        if let Some(c) = self.control.as_ref() {
-            let _ = c.set_state(DaemonState::FailedClosed);
-        }
+        self.record_fatal_cleanup_reason(reason);
         self.cleanup_canonical(DaemonState::FailedClosed);
         Some(DaemonState::FailedClosed)
     }
 
     fn handle_external_signal_attempt_exhaustion(&mut self, err: AppError) -> DaemonState {
+        if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+            return fatal_state;
+        }
         if let Some(c) = self.control.as_ref() {
             c.record_runtime_diagnostic("external_stop_signal", &err, false);
             let _ = c.set_state(DaemonState::FailedClosed);
@@ -1547,6 +1999,9 @@ impl OwnedDaemonSession {
                 Ok(self.handle_fatal_control_event(reason))
             }
             DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy) => {
+                if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+                    return Ok(Some(fatal_state));
+                }
                 let control = self.control.clone().expect("control initialized");
                 let attempt_id = {
                     let mut adm = control.lock_admission();
@@ -1604,7 +2059,11 @@ impl OwnedDaemonSession {
                     }
                 };
 
-                match control.check_quiescent() {
+                let quiescence_result = control.check_quiescent();
+                if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+                    return Ok(Some(fatal_state));
+                }
+                match quiescence_result {
                     Ok(Ok(())) => self.finish_stop_after_quiescence(&control),
                     Ok(Err(reason)) => {
                         match control
@@ -1627,6 +2086,13 @@ impl OwnedDaemonSession {
                         }
                     }
                     Err(err) => {
+                        if is_fatal_singleton_fencing_error(&err) {
+                            let safe = project_safe_error(&err);
+                            return Ok(self.handle_fatal_control_event(format!(
+                                "fatal singleton fencing error during quiescence check: {}",
+                                safe.error_code
+                            )));
+                        }
                         let outcome = control
                             .rollback_shutdown_if_attempt(attempt_id, ShutdownMode::RefuseIfBusy);
                         let superseded =
@@ -1636,6 +2102,9 @@ impl OwnedDaemonSession {
                             &err,
                             superseded,
                         );
+                        if let RollbackOutcome::AlreadyTerminal(terminal) = outcome {
+                            return Ok(Some(terminal));
+                        }
                         Err(err)
                     }
                 }
@@ -1651,6 +2120,9 @@ impl OwnedDaemonSession {
         timeout_secs: u64,
         diagnostic_source: &'static str,
     ) -> AppResult<Option<DaemonState>> {
+        if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+            return Ok(Some(fatal_state));
+        }
         if timeout_secs == 0 || timeout_secs > MAX_DRAIN_TIMEOUT_SECS {
             return Err(AppError::ValidationFailed {
                 message: format!(
@@ -1743,7 +2215,10 @@ impl OwnedDaemonSession {
                 + ChronoDuration::seconds(effective_timeout_secs as i64),
         );
         loop {
-            while let Ok(pending) = self.control_rx.try_recv() {
+            if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+                return Ok(Some(fatal_state));
+            }
+            while let Some(pending) = self.pending_control_events.pop_front() {
                 match pending {
                     DaemonControlEvent::HeartbeatLost(reason)
                     | DaemonControlEvent::FatalStorageFencing(reason) => {
@@ -1755,22 +2230,21 @@ impl OwnedDaemonSession {
                 }
             }
 
-            match control.check_quiescent() {
+            let quiescence_result = control.check_quiescent();
+            if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+                return Ok(Some(fatal_state));
+            }
+            match quiescence_result {
                 Ok(Ok(())) => return self.finish_stop_after_quiescence(&control),
                 Ok(Err(reason)) => {
                     if self.clock.now_utc() >= deadline {
                         // OQ-M05-02: Never force-terminate on timeout or uncertainty.
-                        if matches!(
-                            control.rollback_shutdown_if_attempt(
-                                attempt_id,
-                                ShutdownMode::Drain {
-                                    timeout_secs: effective_timeout_secs,
-                                },
-                            ),
-                            RollbackOutcome::RolledBackToReady
-                        ) {
-                            self.transport.resume_ready();
-                        }
+                        let outcome = control.rollback_shutdown_if_attempt(
+                            attempt_id,
+                            ShutdownMode::Drain {
+                                timeout_secs: effective_timeout_secs,
+                            },
+                        );
                         let err = AppError::Conflict {
                             kind: "ABORT_SHUTDOWN_UNCERTAIN".to_string(),
                             message: format!(
@@ -1778,6 +2252,12 @@ impl OwnedDaemonSession {
                             ),
                         };
                         control.record_runtime_diagnostic(diagnostic_source, &err, false);
+                        if matches!(outcome, RollbackOutcome::RolledBackToReady) {
+                            self.transport.resume_ready();
+                        }
+                        if let RollbackOutcome::AlreadyTerminal(terminal) = outcome {
+                            return Ok(Some(terminal));
+                        }
                         return Err(err);
                     }
                     match self
@@ -1802,19 +2282,27 @@ impl OwnedDaemonSession {
                     }
                 }
                 Err(err) => {
+                    if is_fatal_singleton_fencing_error(&err) {
+                        let safe = project_safe_error(&err);
+                        return Ok(self.handle_fatal_control_event(format!(
+                            "fatal singleton fencing error during quiescence check: {}",
+                            safe.error_code
+                        )));
+                    }
                     // Lock / quiescence uncertain -> abort shutdown and keep daemon alive.
-                    if matches!(
-                        control.rollback_shutdown_if_attempt(
-                            attempt_id,
-                            ShutdownMode::Drain {
-                                timeout_secs: effective_timeout_secs,
-                            },
-                        ),
-                        RollbackOutcome::RolledBackToReady
-                    ) {
+                    let outcome = control.rollback_shutdown_if_attempt(
+                        attempt_id,
+                        ShutdownMode::Drain {
+                            timeout_secs: effective_timeout_secs,
+                        },
+                    );
+                    control.record_runtime_diagnostic(diagnostic_source, &err, false);
+                    if matches!(outcome, RollbackOutcome::RolledBackToReady) {
                         self.transport.resume_ready();
                     }
-                    control.record_runtime_diagnostic(diagnostic_source, &err, false);
+                    if let RollbackOutcome::AlreadyTerminal(terminal) = outcome {
+                        return Ok(Some(terminal));
+                    }
                     return Err(AppError::Conflict {
                         kind: "ABORT_SHUTDOWN_UNCERTAIN".to_string(),
                         message: format!(
@@ -1849,6 +2337,10 @@ impl OwnedDaemonSession {
         let mut consumed_gen: u64 = 0;
 
         loop {
+            if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+                return fatal_state;
+            }
+
             if let Some(flag) = external_stop_flag {
                 if flag.swap(false, Ordering::SeqCst) {
                     let res = self.process_drain_event(30, "external_stop_signal");
@@ -1897,8 +2389,8 @@ impl OwnedDaemonSession {
                 }
             }
 
-            match self.control_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(ev) => match self.process_control_event(ev) {
+            if let Some(ev) = self.pending_control_events.pop_front() {
+                match self.process_control_event(ev) {
                     Ok(Some(final_state)) => return final_state,
                     Ok(None) => {}
                     Err(_) => {
@@ -1907,7 +2399,28 @@ impl OwnedDaemonSession {
                             return st;
                         }
                     }
-                },
+                }
+                continue;
+            }
+
+            match self.control_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ev) => {
+                    if matches!(ev, DaemonControlEvent::Shutdown(_)) {
+                        if let Some(fatal_state) = self.drain_fatal_control_events_first() {
+                            return fatal_state;
+                        }
+                    }
+                    match self.process_control_event(ev) {
+                        Ok(Some(final_state)) => return final_state,
+                        Ok(None) => {}
+                        Err(_) => {
+                            let st = self.state();
+                            if matches!(st, DaemonState::Stopped | DaemonState::FailedClosed) {
+                                return st;
+                            }
+                        }
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => match self.check_idle_shutdown() {
                     Ok(Some(final_state)) => return final_state,
                     Ok(None) => {}
@@ -1919,8 +2432,9 @@ impl OwnedDaemonSession {
                     }
                 },
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.cleanup_canonical(DaemonState::FailedClosed);
-                    return DaemonState::FailedClosed;
+                    return self
+                        .handle_fatal_control_event("control channel disconnected".to_string())
+                        .unwrap_or(DaemonState::FailedClosed);
                 }
             }
         }
@@ -1940,38 +2454,26 @@ impl OwnedDaemonSession {
             hb.stop_and_join();
         }
 
-        // 3. Conditional DB singleton in-place CAS release
-        if target_terminal != DaemonState::FailedClosed
-            || matches!(self.db_ownership, DbSingletonOwnership::VerifiedOwned)
-        {
-            let allow_db_release = target_terminal == DaemonState::Stopped
-                && self.db_ownership == DbSingletonOwnership::VerifiedOwned;
-            // Even when recovering/start_serving failedClosed BEFORE losing ownership,
-            // only release if ownership was explicitly verified and NOT HeartbeatLost/STALE.
-            let allow_pre_ready_failed_release = target_terminal == DaemonState::FailedClosed
-                && self.db_ownership == DbSingletonOwnership::VerifiedOwned
-                && matches!(
-                    self.control.as_ref().map(DaemonControlRef::current_state),
-                    Some(
-                        DaemonState::Starting | DaemonState::Recovering | DaemonState::FailedClosed
-                    )
+        // 2.5 & 3. Linearized gate authorization + conditional DB singleton in-place CAS release.
+        let release_authorized = self.observe_fatal_events_during_cleanup(target_terminal);
+        if release_authorized {
+            let mut flight_guard = DbReleaseFlightGuard {
+                control: self.control.as_ref(),
+                disarmed: false,
+            };
+            let release_res = if let Some(storage) = self.storage.as_ref() {
+                let now_utc = self.clock.now_utc().to_rfc3339_utc();
+                storage.release_singleton_lock_in_place(
+                    &self.owner_id,
+                    self.fencing_token,
+                    &now_utc,
                 )
-                && self.cleanup_errors.is_empty();
-
-            if allow_db_release || allow_pre_ready_failed_release {
-                if let Some(storage) = self.storage.as_ref() {
-                    let now_utc = self.clock.now_utc().to_rfc3339_utc();
-                    if let Err(err) = storage.release_singleton_lock_in_place(
-                        &self.owner_id,
-                        self.fencing_token,
-                        &now_utc,
-                    ) {
-                        self.cleanup_errors
-                            .push(format!("db singleton in-place release failed: {err}"));
-                    }
-                    self.db_ownership = DbSingletonOwnership::NotHeld;
-                }
-            }
+            } else {
+                Ok(())
+            };
+            flight_guard.disarmed = true;
+            drop(flight_guard);
+            self.finalize_db_release_gate(release_res);
         }
 
         // 4 & 5. OS LockFileEx Unlock+CloseHandle then Mutex ReleaseMutex+CloseHandle on owning thread
@@ -1996,6 +2498,25 @@ impl Drop for OwnedDaemonSession {
     }
 }
 
+struct DbReleaseFlightGuard<'a> {
+    control: Option<&'a DaemonControlRef>,
+    disarmed: bool,
+}
+
+impl Drop for DbReleaseFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(c) = self.control {
+            if let Ok(mut gate) = c.inner.ownership_gate.lock() {
+                gate.phase = DbReleaseGatePhase::Sealed;
+                gate.db_release_sealed = true;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BootFailure {
     pub state: DaemonState,
@@ -2008,8 +2529,102 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Condvar};
     use std::thread;
+    use std::time::Instant;
+
+    struct TimedBarrier {
+        parties: usize,
+        label: &'static str,
+        state: Mutex<(usize, usize, bool)>,
+        cv: Condvar,
+    }
+
+    impl TimedBarrier {
+        fn new(parties: usize, label: &'static str) -> Self {
+            Self {
+                parties,
+                label,
+                state: Mutex::new((0, 0, false)),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn wait(&self) {
+            let timeout = Duration::from_secs(5);
+            let deadline = Instant::now() + timeout;
+            let mut g = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(_) => panic!(
+                    "TimedBarrier '{}' observed poisoned mutex after prior timeout",
+                    self.label
+                ),
+            };
+            if g.2 {
+                let arrived = g.0;
+                drop(g);
+                panic!(
+                    "TimedBarrier '{}' aborted after peer timeout ({}/{} arrived)",
+                    self.label, arrived, self.parties
+                );
+            }
+            let gen = g.1;
+            g.0 += 1;
+            if g.0 >= self.parties {
+                g.0 = 0;
+                g.1 = gen + 1;
+                self.cv.notify_all();
+                return;
+            }
+            while g.1 == gen {
+                if g.2 {
+                    let arrived = g.0;
+                    drop(g);
+                    panic!(
+                        "TimedBarrier '{}' aborted after peer timeout ({}/{} arrived)",
+                        self.label, arrived, self.parties
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let arrived = g.0;
+                    g.2 = true;
+                    self.cv.notify_all();
+                    drop(g);
+                    panic!(
+                        "TimedBarrier '{}' timed out after {:?} ({}/{} arrived)",
+                        self.label, timeout, arrived, self.parties
+                    );
+                }
+                let (next_guard, res) = match self.cv.wait_timeout(g, remaining) {
+                    Ok(v) => v,
+                    Err(_) => panic!(
+                        "TimedBarrier '{}' observed poisoned mutex while waiting",
+                        self.label
+                    ),
+                };
+                g = next_guard;
+                if g.2 {
+                    let arrived = g.0;
+                    drop(g);
+                    panic!(
+                        "TimedBarrier '{}' aborted after peer timeout ({}/{} arrived)",
+                        self.label, arrived, self.parties
+                    );
+                }
+                if res.timed_out() && g.1 == gen {
+                    let arrived = g.0;
+                    g.2 = true;
+                    self.cv.notify_all();
+                    drop(g);
+                    panic!(
+                        "TimedBarrier '{}' timed out after {:?} ({}/{} arrived)",
+                        self.label, timeout, arrived, self.parties
+                    );
+                }
+            }
+        }
+    }
 
     struct UnitFixedClock(Mutex<UtcTimestamp>);
 
@@ -2048,9 +2663,43 @@ mod tests {
         }
     }
 
+    struct UnitOsPort {
+        released: Arc<AtomicUsize>,
+    }
+
+    impl OsSingletonPort for UnitOsPort {
+        fn acquire_profile_singleton(
+            &self,
+            identity: &ProfileIdentityRef,
+            _instance_id: &str,
+            _pid: u32,
+        ) -> AppResult<SingletonAcquireOutcome> {
+            Ok(SingletonAcquireOutcome::Acquired {
+                guard: Box::new(UnitOsGuard {
+                    hash: identity.profile_hash.clone(),
+                    path: identity.lock_file_path.clone(),
+                    released: Arc::clone(&self.released),
+                }),
+                prior_abandoned_crash: false,
+            })
+        }
+
+        fn verify_process_liveness(
+            &self,
+            _pid: u32,
+            _expected_started_at_unix_ms: Option<i64>,
+        ) -> ProcessLiveness {
+            ProcessLiveness::Dead
+        }
+    }
+
+    type UnitVoidHook = Box<dyn FnOnce() + Send + Sync>;
+
     struct UnitTransport {
         resume_calls: AtomicUsize,
         cleanups: AtomicUsize,
+        stop_cleanup_hooks: Mutex<VecDeque<UnitVoidHook>>,
+        events: Mutex<Vec<&'static str>>,
     }
 
     impl UnitTransport {
@@ -2058,28 +2707,47 @@ mod tests {
             Self {
                 resume_calls: AtomicUsize::new(0),
                 cleanups: AtomicUsize::new(0),
+                stop_cleanup_hooks: Mutex::new(VecDeque::new()),
+                events: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl DaemonTransportHook for UnitTransport {
         fn bind_endpoint(&self, _: &DaemonBootContext) -> AppResult<()> {
+            self.events.lock().unwrap().push("bind_endpoint");
             Ok(())
         }
         fn start_serving(&self, _: Arc<dyn DaemonControlHandle>) -> AppResult<()> {
+            self.events.lock().unwrap().push("start_serving");
             Ok(())
         }
-        fn begin_draining(&self) {}
+        fn begin_draining(&self) {
+            self.events.lock().unwrap().push("begin_draining");
+        }
         fn resume_ready(&self) {
+            self.events.lock().unwrap().push("resume_ready");
             self.resume_calls.fetch_add(1, Ordering::SeqCst);
         }
         fn stop_and_cleanup(&self) {
+            self.events.lock().unwrap().push("stop_and_cleanup");
             self.cleanups.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.stop_cleanup_hooks.lock().unwrap().pop_front() {
+                hook();
+            }
         }
     }
 
+    type UnitListLocksHook = Box<dyn FnOnce() -> AppResult<Vec<ExecutionLockInfo>> + Send>;
+    type UnitRenewHook = Box<dyn FnOnce() -> AppResult<crate::ports::RenewedLockInfo> + Send>;
+    type UnitReleaseHook = Box<dyn FnOnce() -> AppResult<()> + Send>;
+
     struct UnitStubStorage {
         locks: Mutex<HashMap<String, ExecutionLockInfo>>,
+        list_locks_results: Mutex<VecDeque<AppResult<Vec<ExecutionLockInfo>>>>,
+        list_locks_hooks: Mutex<VecDeque<UnitListLocksHook>>,
+        renew_hooks: Mutex<VecDeque<UnitRenewHook>>,
+        release_hooks: Mutex<VecDeque<UnitReleaseHook>>,
         release_singleton_calls: AtomicUsize,
     }
 
@@ -2087,6 +2755,10 @@ mod tests {
         fn new() -> Self {
             Self {
                 locks: Mutex::new(HashMap::new()),
+                list_locks_results: Mutex::new(VecDeque::new()),
+                list_locks_hooks: Mutex::new(VecDeque::new()),
+                renew_hooks: Mutex::new(VecDeque::new()),
+                release_hooks: Mutex::new(VecDeque::new()),
                 release_singleton_calls: AtomicUsize::new(0),
             }
         }
@@ -2361,29 +3033,67 @@ mod tests {
             Ok(self.locks.lock().unwrap().get(resource_key).cloned())
         }
         fn list_execution_locks(&self) -> AppResult<Vec<ExecutionLockInfo>> {
+            if let Some(hook) = self.list_locks_hooks.lock().unwrap().pop_front() {
+                return hook();
+            }
+            if let Some(res) = self.list_locks_results.lock().unwrap().pop_front() {
+                return res;
+            }
             Ok(self.locks.lock().unwrap().values().cloned().collect())
         }
         fn renew_execution_lock(
             &self,
-            _: &str,
-            _: &str,
-            _: i64,
-            _: i64,
-            _: &str,
+            resource_key: &str,
+            owner_id: &str,
+            expected_fencing_token: i64,
+            ttl_seconds: i64,
+            now_utc: &str,
         ) -> AppResult<crate::ports::RenewedLockInfo> {
-            unimplemented!()
+            if let Some(hook) = self.renew_hooks.lock().unwrap().pop_front() {
+                return hook();
+            }
+            let now_ts = UtcTimestamp::parse_rfc3339(now_utc).unwrap();
+            let exp = UtcTimestamp::from_datetime(
+                now_ts.as_datetime() + ChronoDuration::seconds(ttl_seconds.max(1)),
+            )
+            .to_rfc3339_utc();
+            Ok(crate::ports::RenewedLockInfo {
+                resource_key: resource_key.to_string(),
+                owner_id: owner_id.to_string(),
+                fencing_token: expected_fencing_token,
+                heartbeat_at: now_utc.to_string(),
+                expires_at: exp,
+            })
         }
         fn claim_singleton_lock(
             &self,
-            _: &str,
-            _: i64,
-            _: &str,
-            _: Option<&VerifiedDeadOwnerProof>,
+            new_owner_id: &str,
+            ttl_seconds: i64,
+            now_utc: &str,
+            _proof: Option<&VerifiedDeadOwnerProof>,
         ) -> AppResult<i64> {
-            unimplemented!()
+            let now_ts = UtcTimestamp::parse_rfc3339(now_utc).unwrap();
+            let exp = UtcTimestamp::from_datetime(
+                now_ts.as_datetime() + ChronoDuration::seconds(ttl_seconds.max(1)),
+            )
+            .to_rfc3339_utc();
+            self.locks.lock().unwrap().insert(
+                SINGLETON_LOCK_KEY.to_string(),
+                ExecutionLockInfo {
+                    resource_key: SINGLETON_LOCK_KEY.to_string(),
+                    owner_id: new_owner_id.to_string(),
+                    fencing_token: 1,
+                    heartbeat_at: now_utc.to_string(),
+                    expires_at: exp,
+                },
+            );
+            Ok(1)
         }
         fn release_singleton_lock_in_place(&self, _: &str, _: i64, _: &str) -> AppResult<()> {
             self.release_singleton_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.release_hooks.lock().unwrap().pop_front() {
+                return hook();
+            }
             Ok(())
         }
         fn insert_graph_run(
@@ -2721,7 +3431,20 @@ mod tests {
         }
     }
 
-    struct UnitStubApi;
+    type UnitHarnessRecoveryHook =
+        Box<dyn FnOnce() -> AppResult<crate::dto::RecoveryInspection> + Send>;
+
+    struct UnitStubApi {
+        harness_recovery_hooks: Mutex<VecDeque<UnitHarnessRecoveryHook>>,
+    }
+
+    impl UnitStubApi {
+        fn new() -> Self {
+            Self {
+                harness_recovery_hooks: Mutex::new(VecDeque::new()),
+            }
+        }
+    }
 
     impl PlatformApi for UnitStubApi {
         fn get_platform_info(&self, _: &RequestContext) -> AppResult<crate::ports::PlatformInfo> {
@@ -2893,7 +3616,14 @@ mod tests {
             _: &RequestContext,
             _: Option<&gantry_domain::ProjectId>,
         ) -> AppResult<crate::dto::RecoveryInspection> {
-            unimplemented!()
+            if let Some(hook) = self.harness_recovery_hooks.lock().unwrap().pop_front() {
+                return hook();
+            }
+            Ok(crate::dto::RecoveryInspection {
+                project_id: None,
+                candidates: vec![],
+                checked_at: UtcTimestamp::now(),
+            })
         }
         fn recover_harness_change(
             &self,
@@ -2972,7 +3702,7 @@ mod tests {
             _: &RequestContext,
             _: Option<&gantry_domain::ProjectId>,
         ) -> AppResult<crate::graph_dto::GraphRecoveryInspection> {
-            unimplemented!()
+            Ok(crate::graph_dto::GraphRecoveryInspection { candidates: vec![] })
         }
         fn recover_graph_run(
             &self,
@@ -3133,7 +3863,7 @@ mod tests {
             _: &RequestContext,
             _: Option<&gantry_domain::ProjectId>,
         ) -> AppResult<crate::loop_dto::MissionRecoveryInspection> {
-            unimplemented!()
+            Ok(crate::loop_dto::MissionRecoveryInspection { candidates: vec![] })
         }
         fn recover_mission(
             &self,
@@ -3234,7 +3964,7 @@ mod tests {
         Arc<AtomicUsize>,
     ) {
         let storage = Arc::new(UnitStubStorage::new());
-        let api: Arc<dyn PlatformApi> = Arc::new(UnitStubApi);
+        let api: Arc<dyn PlatformApi> = Arc::new(UnitStubApi::new());
         let clock = Arc::new(UnitFixedClock::new());
         let transport = Arc::new(UnitTransport::new());
         let os_released = Arc::new(AtomicUsize::new(0));
@@ -3263,6 +3993,7 @@ mod tests {
                     active_shutdown_mode: None,
                     shutdown_attempt_id: initial_attempt_id,
                 }),
+                ownership_gate: Mutex::new(OwnershipGateState::default()),
                 connected_clients: AtomicUsize::new(0),
                 last_activity_utc: Mutex::new(clock.now_utc()),
                 early_shutdown_requested: AtomicBool::new(false),
@@ -3294,9 +4025,11 @@ mod tests {
             heartbeat: None,
             control: Some(control.clone()),
             control_rx,
+            pending_control_events: VecDeque::new(),
             recovery_report: None,
             cleanup_errors: Vec::new(),
             cleanup_executed: false,
+            post_release_fatal_observed: false,
             last_shutdown_outcome: None,
             _not_send_sync: PhantomData,
         };
@@ -3489,7 +4222,7 @@ mod tests {
         assert!(!sig.has_pending_since(u64::MAX));
 
         // Concurrent notify + consume race when saturated stays saturated and loses zero post-swap notifies.
-        let barrier = Arc::new(Barrier::new(5));
+        let barrier = Arc::new(TimedBarrier::new(5, "ut_03_signal_overflow_race"));
         let mut handles = Vec::new();
         for _ in 0..4 {
             let sig_c = Arc::clone(&sig);
@@ -3635,6 +4368,117 @@ mod tests {
         assert!(!diags[0].summary.contains("C:\\Users\\secret"));
         assert!(diags[0].superseded_by_drain);
 
+        // Exercise ALL 9 AppError variants at runtime through project_safe_error + record_runtime_diagnostic.
+        let secret_sentinel = "SECRET_SQL_SELECT_PATH_C:\\private\\runtime.db_token=xyz999";
+        let all_variants: Vec<(AppError, &'static str, &str, &str)> = vec![
+            (
+                AppError::Domain {
+                    message: secret_sentinel.to_string(),
+                },
+                "domain",
+                "DOMAIN_ERROR",
+                "domain invariant error",
+            ),
+            (
+                AppError::ValidationFailed {
+                    message: secret_sentinel.to_string(),
+                    diagnostics: Vec::new(),
+                },
+                "validation_failed",
+                "VALIDATION_FAILED",
+                "validation failed",
+            ),
+            (
+                AppError::PolicyViolation {
+                    rule: "NO_UNSAFE_FS".to_string(),
+                    message: secret_sentinel.to_string(),
+                },
+                "policy_violation",
+                "NO_UNSAFE_FS",
+                "policy violation: NO_UNSAFE_FS",
+            ),
+            (
+                AppError::ApprovalError {
+                    message: secret_sentinel.to_string(),
+                },
+                "approval_error",
+                "APPROVAL_ERROR",
+                "approval error",
+            ),
+            (
+                AppError::Conflict {
+                    kind: "SINGLETON_OWNER_ALIVE".to_string(),
+                    message: secret_sentinel.to_string(),
+                },
+                "conflict",
+                "SINGLETON_OWNER_ALIVE",
+                "conflict: SINGLETON_OWNER_ALIVE",
+            ),
+            (
+                AppError::Storage {
+                    operation: "open_verified_and_migrate".to_string(),
+                    message: secret_sentinel.to_string(),
+                },
+                "storage",
+                "open_verified_and_migrate",
+                "storage error during open_verified_and_migrate",
+            ),
+            (
+                AppError::Filesystem {
+                    operation: "canonicalize".to_string(),
+                    message: secret_sentinel.to_string(),
+                },
+                "filesystem",
+                "canonicalize",
+                "filesystem error during canonicalize",
+            ),
+            (
+                AppError::Configuration {
+                    message: secret_sentinel.to_string(),
+                },
+                "configuration",
+                "CONFIGURATION_ERROR",
+                "configuration error",
+            ),
+            (
+                AppError::NotFound {
+                    entity: "Profile".to_string(),
+                    id: secret_sentinel.to_string(),
+                },
+                "not_found",
+                "Profile",
+                "entity not found: Profile",
+            ),
+        ];
+        assert_eq!(all_variants.len(), 9);
+        for (err, exp_cat, exp_code, exp_sum) in &all_variants {
+            let proj = project_safe_error(err);
+            assert_eq!(proj.error_category, *exp_cat);
+            assert_eq!(proj.error_code, *exp_code);
+            assert_eq!(proj.summary, *exp_sum);
+            assert!(!proj.error_code.contains("SECRET_SQL_SELECT_PATH"));
+            assert!(!proj.summary.contains("runtime.db"));
+            assert!(!proj.summary.contains("token=xyz999"));
+            control.record_runtime_diagnostic("ut_04_all_variants", err, false);
+        }
+        let non_singleton_proj = project_safe_error(&AppError::Conflict {
+            kind: "NON_SINGLETON_LOCK_UNEXPIRED".to_string(),
+            message: secret_sentinel.to_string(),
+        });
+        assert_eq!(non_singleton_proj.error_category, "conflict");
+        assert_eq!(
+            non_singleton_proj.error_code,
+            "NON_SINGLETON_LOCK_UNEXPIRED"
+        );
+        assert!(!non_singleton_proj.summary.contains("runtime.db"));
+
+        let after_variants = control.runtime_diagnostics();
+        assert_eq!(after_variants.len(), 10);
+        for diag in after_variants.iter().skip(1) {
+            assert!(!diag.summary.contains("SECRET_SQL_SELECT_PATH"));
+            assert!(!diag.error_code.contains("runtime.db"));
+        }
+
         // 35 distinct entries trigger bounded FIFO eviction keeping the newest 32.
         for i in 0..35 {
             control.record_runtime_diagnostic(
@@ -3651,5 +4495,1414 @@ mod tests {
         assert_eq!(bounded.first().unwrap().error_code, "op_03");
         assert_eq!(bounded.last().unwrap().error_code, "op_34");
         assert!(sess.cleanup_errors().is_empty());
+    }
+
+    #[test]
+    fn ut_05_reaud02_fatal_control_events_preempt_os_signal_at_u64_max() {
+        // Case 1: FatalStorageFencing + ExternalStopSignal both pending at u64::MAX with VerifiedOwned.
+        {
+            let (mut sess, control, storage, _, _, os_released) = build_unit_session(
+                DaemonMode::Explicit,
+                u64::MAX,
+                DbSingletonOwnership::VerifiedOwned,
+            );
+            let os_sig = ExternalStopSignal::new();
+            os_sig.notify();
+            control.signal_fatal_fencing("fencing_lost_case_1");
+
+            assert_eq!(
+                sess.run_until_stopped_with_signal(Some(&os_sig)),
+                DaemonState::FailedClosed
+            );
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "fencing_lost_case_1"));
+            assert!(
+                !sess
+                    .runtime_diagnostics()
+                    .iter()
+                    .any(|d| d.error_code == "SHUTDOWN_ATTEMPT_ID_OVERFLOW"),
+                "fatal control event must preempt attempt exhaustion"
+            );
+        }
+
+        // Case 2: HeartbeatLost + ExternalStopSignal both pending at u64::MAX with VerifiedOwned.
+        {
+            let (mut sess, control, storage, _, _, os_released) = build_unit_session(
+                DaemonMode::Explicit,
+                u64::MAX,
+                DbSingletonOwnership::VerifiedOwned,
+            );
+            let os_sig = ExternalStopSignal::new();
+            os_sig.notify();
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::HeartbeatLost(
+                    "heartbeat_lost_case_2".to_string(),
+                ))
+                .unwrap();
+
+            assert_eq!(
+                sess.run_until_stopped_with_signal(Some(&os_sig)),
+                DaemonState::FailedClosed
+            );
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "heartbeat_lost_case_2"));
+            assert!(
+                !sess
+                    .runtime_diagnostics()
+                    .iter()
+                    .any(|d| d.error_code == "SHUTDOWN_ATTEMPT_ID_OVERFLOW"),
+                "HeartbeatLost must preempt attempt exhaustion"
+            );
+        }
+
+        // Case 3: process_drain_event and handle_external_signal_attempt_exhaustion both prioritize fatal events.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::HeartbeatLost(
+                    "heartbeat_before_drain".to_string(),
+                ))
+                .unwrap();
+            let res = sess
+                .process_drain_event(30, "external_stop_signal")
+                .expect("fatal event must converge cleanly");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(control.lock_admission().shutdown_attempt_id, 0);
+        }
+        {
+            let (mut sess, control, storage, _, _, os_released) = build_unit_session(
+                DaemonMode::Explicit,
+                u64::MAX,
+                DbSingletonOwnership::VerifiedOwned,
+            );
+            control.signal_fatal_fencing("fencing_before_exhaustion_helper");
+            let term = sess.handle_external_signal_attempt_exhaustion(AppError::Conflict {
+                kind: "SHUTDOWN_ATTEMPT_ID_OVERFLOW".to_string(),
+                message: "overflow".to_string(),
+            });
+            assert_eq!(term, DaemonState::FailedClosed);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "fencing_before_exhaustion_helper"));
+        }
+
+        // Case 4: Non-fatal Shutdown buffered during drain_fatal_control_events_first is preserved FIFO without duplication.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            assert_eq!(
+                control
+                    .request_shutdown(ShutdownMode::RefuseIfBusy)
+                    .unwrap(),
+                ShutdownOutcome::RequestAccepted
+            );
+            assert_eq!(sess.drain_fatal_control_events_first(), None);
+            assert_eq!(sess.pending_control_events.len(), 1);
+            assert_eq!(sess.run_until_stopped(None), DaemonState::Stopped);
+            assert!(sess.pending_control_events.is_empty());
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn ut_06_reaud01_malformed_lock_separation_and_fatal_fencing_escalation() {
+        // 1. Runtime check_quiescent_db_locks uses MALFORMED_EXECUTION_LOCK and keeps daemon Ready + records diagnostic.
+        {
+            let (mut sess, control, storage, _, clock, _) =
+                build_unit_session(DaemonMode::Auto, 0, DbSingletonOwnership::VerifiedOwned);
+            storage.locks.lock().unwrap().insert(
+                "run:malformed_rt".to_string(),
+                ExecutionLockInfo {
+                    resource_key: "run:malformed_rt".to_string(),
+                    owner_id: "worker:bad".to_string(),
+                    fencing_token: 1,
+                    heartbeat_at: clock.now_utc().to_rfc3339_utc(),
+                    expires_at: "not-a-timestamp".to_string(),
+                },
+            );
+            clock.advance_secs(901);
+            let err = sess
+                .check_idle_shutdown()
+                .expect_err("malformed non-singleton lock must err non-fatally");
+            assert!(matches!(
+                err,
+                AppError::Conflict { ref kind, .. } if kind == "MALFORMED_EXECUTION_LOCK"
+            ));
+            assert_eq!(control.current_state(), DaemonState::Ready);
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].error_code, "MALFORMED_EXECUTION_LOCK");
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. StartupRecoveryCoordinator also uses MALFORMED_EXECUTION_LOCK for non-singleton malformed expires_at.
+        {
+            let storage = UnitStubStorage::new();
+            let clock = UnitFixedClock::new();
+            storage.locks.lock().unwrap().insert(
+                "run:malformed_boot".to_string(),
+                ExecutionLockInfo {
+                    resource_key: "run:malformed_boot".to_string(),
+                    owner_id: "worker:bad".to_string(),
+                    fencing_token: 1,
+                    heartbeat_at: clock.now_utc().to_rfc3339_utc(),
+                    expires_at: "corrupt-ts".to_string(),
+                },
+            );
+            let api = UnitStubApi::new();
+            let err =
+                StartupRecoveryCoordinator::run_startup_recovery(&storage, &api, &clock, "ins_ut")
+                    .expect_err("startup recovery must reject malformed non-singleton lock");
+            assert!(matches!(
+                err,
+                AppError::Conflict { ref kind, .. } if kind == "MALFORMED_EXECUTION_LOCK"
+            ));
+        }
+
+        // 3. Fatal singleton fencing errors (STALE_SINGLETON_FENCING & LOCK_OWNERSHIP_UNCERTAIN)
+        // returned during quiescence escalate immediately to FailedClosed + LostOrUncertain with 0 DB releases.
+        for fatal_kind in ["STALE_SINGLETON_FENCING", "LOCK_OWNERSHIP_UNCERTAIN"] {
+            let (mut sess, control, storage, transport, clock, os_released) =
+                build_unit_session(DaemonMode::Auto, 0, DbSingletonOwnership::VerifiedOwned);
+            storage
+                .list_locks_results
+                .lock()
+                .unwrap()
+                .push_back(Err(AppError::Conflict {
+                    kind: fatal_kind.to_string(),
+                    message: "simulated storage singleton fencing error".to_string(),
+                }));
+            clock.advance_secs(901);
+            let res = sess
+                .check_idle_shutdown()
+                .expect("fatal fencing must escalate cleanly to FailedClosed");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(transport.resume_calls.load(Ordering::SeqCst), 0);
+            assert!(sess.cleanup_errors().iter().any(|e| e.contains(fatal_kind)));
+        }
+    }
+
+    #[test]
+    fn ut_07_reaud03_already_terminal_err_arms_converge_and_preserve_diagnostic() {
+        // 1. check_idle_shutdown Err arm when concurrently transitioned to FailedClosed -> Ok(Some(FailedClosed)) + diagnostic.
+        {
+            let (mut sess, control, storage, _, clock, _) =
+                build_unit_session(DaemonMode::Auto, 0, DbSingletonOwnership::VerifiedOwned);
+            let ctl_hook = control.clone();
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    ctl_hook.set_state(DaemonState::FailedClosed).unwrap();
+                    Err(AppError::Storage {
+                        operation: "list_execution_locks".to_string(),
+                        message: "transient idle error on terminal race".to_string(),
+                    })
+                }));
+            clock.advance_secs(901);
+            let res = sess
+                .check_idle_shutdown()
+                .expect("AlreadyTerminal Err arm must converge to Ok(Some(FailedClosed))");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].source, "check_idle_shutdown");
+            assert_eq!(diags[0].error_code, "list_execution_locks");
+        }
+
+        // 2. process_control_event(RefuseIfBusy) Err arm when concurrently transitioned to Stopped -> Ok(Some(Stopped)) + diagnostic.
+        {
+            let (mut sess, control, storage, _, _, _) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let ctl_hook = control.clone();
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    ctl_hook.set_state(DaemonState::Stopped).unwrap();
+                    Err(AppError::Storage {
+                        operation: "list_execution_locks".to_string(),
+                        message: "transient refuse_if_busy error on terminal race".to_string(),
+                    })
+                }));
+            let res = sess
+                .process_control_event(DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy))
+                .expect("AlreadyTerminal RefuseIfBusy Err arm must converge to Ok(Some(Stopped))");
+            assert_eq!(res, Some(DaemonState::Stopped));
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].source, "process_control_event.refuse_if_busy");
+            assert_eq!(diags[0].error_code, "list_execution_locks");
+        }
+
+        // 3. process_drain_event Err arm when concurrently transitioned to FailedClosed -> Ok(Some(FailedClosed)) + diagnostic.
+        {
+            let (mut sess, control, storage, _, _, _) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let ctl_hook = control.clone();
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    ctl_hook.set_state(DaemonState::FailedClosed).unwrap();
+                    Err(AppError::Storage {
+                        operation: "list_execution_locks".to_string(),
+                        message: "transient drain error on terminal race".to_string(),
+                    })
+                }));
+            let res = sess
+                .process_drain_event(10, "process_control_event.drain")
+                .expect("AlreadyTerminal Drain Err arm must converge to Ok(Some(FailedClosed))");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].source, "process_control_event.drain");
+            assert_eq!(diags[0].error_code, "list_execution_locks");
+        }
+
+        // 4. process_drain_event timeout arm when concurrently transitioned to Stopped -> Ok(Some(Stopped)) + diagnostic.
+        {
+            let (mut sess, control, storage, transport, clock, _) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            storage.locks.lock().unwrap().insert(
+                "run:active_drain_t1".to_string(),
+                ExecutionLockInfo {
+                    resource_key: "run:active_drain_t1".to_string(),
+                    owner_id: "worker:active".to_string(),
+                    fencing_token: 1,
+                    heartbeat_at: clock.now_utc().to_rfc3339_utc(),
+                    expires_at: UtcTimestamp::from_datetime(
+                        clock.now_utc().as_datetime() + ChronoDuration::seconds(300),
+                    )
+                    .to_rfc3339_utc(),
+                },
+            );
+            let ctl_hook = control.clone();
+            let clk_hook = Arc::clone(&clock);
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    clk_hook.advance_secs(15);
+                    ctl_hook.set_state(DaemonState::Stopped).unwrap();
+                    Ok(vec![ExecutionLockInfo {
+                        resource_key: "run:active_drain_t1".to_string(),
+                        owner_id: "worker:active".to_string(),
+                        fencing_token: 1,
+                        heartbeat_at: clk_hook.now_utc().to_rfc3339_utc(),
+                        expires_at: UtcTimestamp::from_datetime(
+                            clk_hook.now_utc().as_datetime() + ChronoDuration::seconds(300),
+                        )
+                        .to_rfc3339_utc(),
+                    }])
+                }));
+            let res = sess
+                .process_drain_event(10, "process_control_event.drain")
+                .expect("AlreadyTerminal drain timeout (Stopped) must converge cleanly");
+            assert_eq!(res, Some(DaemonState::Stopped));
+            assert_eq!(transport.resume_calls.load(Ordering::SeqCst), 0);
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].source, "process_control_event.drain");
+            assert_eq!(diags[0].error_code, "ABORT_SHUTDOWN_UNCERTAIN");
+        }
+
+        // 5. process_drain_event timeout arm when concurrently transitioned to FailedClosed -> Ok(Some(FailedClosed)) + diagnostic.
+        {
+            let (mut sess, control, storage, transport, clock, _) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let ctl_hook = control.clone();
+            let clk_hook = Arc::clone(&clock);
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    clk_hook.advance_secs(15);
+                    ctl_hook.set_state(DaemonState::FailedClosed).unwrap();
+                    Ok(vec![ExecutionLockInfo {
+                        resource_key: "run:active_drain_t2".to_string(),
+                        owner_id: "worker:active".to_string(),
+                        fencing_token: 1,
+                        heartbeat_at: clk_hook.now_utc().to_rfc3339_utc(),
+                        expires_at: UtcTimestamp::from_datetime(
+                            clk_hook.now_utc().as_datetime() + ChronoDuration::seconds(300),
+                        )
+                        .to_rfc3339_utc(),
+                    }])
+                }));
+            let res = sess
+                .process_drain_event(10, "process_control_event.drain")
+                .expect("AlreadyTerminal drain timeout (FailedClosed) must converge cleanly");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(transport.resume_calls.load(Ordering::SeqCst), 0);
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].source, "process_control_event.drain");
+            assert_eq!(diags[0].error_code, "ABORT_SHUTDOWN_UNCERTAIN");
+        }
+
+        // 6. Non-terminal drain timeout must still propagate Err(ABORT_SHUTDOWN_UNCERTAIN) + resume Ready + preserve diagnostic.
+        {
+            let (mut sess, control, storage, transport, clock, _) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let clk_hook = Arc::clone(&clock);
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    clk_hook.advance_secs(15);
+                    Ok(vec![ExecutionLockInfo {
+                        resource_key: "run:active_drain_t3".to_string(),
+                        owner_id: "worker:active".to_string(),
+                        fencing_token: 1,
+                        heartbeat_at: clk_hook.now_utc().to_rfc3339_utc(),
+                        expires_at: UtcTimestamp::from_datetime(
+                            clk_hook.now_utc().as_datetime() + ChronoDuration::seconds(300),
+                        )
+                        .to_rfc3339_utc(),
+                    }])
+                }));
+            let err = sess
+                .process_drain_event(10, "process_control_event.drain")
+                .expect_err("non-terminal drain timeout must still err");
+            assert!(matches!(
+                err,
+                AppError::Conflict { ref kind, .. } if kind == "ABORT_SHUTDOWN_UNCERTAIN"
+            ));
+            assert_eq!(control.current_state(), DaemonState::Ready);
+            assert_eq!(transport.resume_calls.load(Ordering::SeqCst), 1);
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].source, "process_control_event.drain");
+            assert_eq!(diags[0].error_code, "ABORT_SHUTDOWN_UNCERTAIN");
+        }
+
+        // 7. Non-terminal rollback error must still propagate Err(...) while recording diagnostic.
+        {
+            let (mut sess, control, storage, _, clock, _) =
+                build_unit_session(DaemonMode::Auto, 0, DbSingletonOwnership::VerifiedOwned);
+            storage
+                .list_locks_results
+                .lock()
+                .unwrap()
+                .push_back(Err(AppError::Storage {
+                    operation: "list_execution_locks".to_string(),
+                    message: "transient non-terminal error".to_string(),
+                }));
+            clock.advance_secs(901);
+            let err = sess
+                .check_idle_shutdown()
+                .expect_err("non-terminal error must still propagate Err");
+            assert!(matches!(err, AppError::Storage { .. }));
+            assert_eq!(control.current_state(), DaemonState::Ready);
+            let diags = sess.runtime_diagnostics();
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].source, "check_idle_shutdown");
+        }
+    }
+
+    #[test]
+    fn ut_08_aud22_01_fatal_event_priority_and_cleanup_boundaries() {
+        // 1. [Shutdown(RefuseIfBusy), HeartbeatLost] FIFO race via both run_until_stopped and direct process_control_event.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy))
+                .unwrap();
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::HeartbeatLost(
+                    "hb_lost_after_refuse_fifo".to_string(),
+                ))
+                .unwrap();
+
+            assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "hb_lost_after_refuse_fifo"));
+        }
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::HeartbeatLost(
+                    "hb_lost_direct_refuse".to_string(),
+                ))
+                .unwrap();
+            let res = sess
+                .process_control_event(DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy))
+                .expect("fatal event must preempt RefuseIfBusy");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+        }
+
+        // 2. [Shutdown(RefuseIfBusy), FatalStorageFencing] FIFO race.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy))
+                .unwrap();
+            control.signal_fatal_fencing("fencing_after_refuse_fifo");
+
+            assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "fencing_after_refuse_fifo"));
+        }
+
+        // 3. HeartbeatLost arrives DURING check_idle_shutdown() quiescence check (deterministic TimedBarrier).
+        {
+            let (mut sess, control, storage, _, clock, os_released) =
+                build_unit_session(DaemonMode::Auto, 0, DbSingletonOwnership::VerifiedOwned);
+            let enter_bar = Arc::new(TimedBarrier::new(2, "ut_08_idle_hb_enter"));
+            let sent_bar = Arc::new(TimedBarrier::new(2, "ut_08_idle_hb_sent"));
+            let enter_hook = Arc::clone(&enter_bar);
+            let sent_hook = Arc::clone(&sent_bar);
+            let ctl_sender = control.clone();
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    enter_hook.wait();
+                    sent_hook.wait();
+                    Ok(vec![])
+                }));
+            let tx_sender = thread::spawn(move || {
+                enter_bar.wait();
+                ctl_sender
+                    .inner
+                    .control_tx
+                    .send(DaemonControlEvent::HeartbeatLost(
+                        "hb_lost_mid_idle_quiescence".to_string(),
+                    ))
+                    .unwrap();
+                sent_bar.wait();
+            });
+            clock.advance_secs(901);
+            let res = sess
+                .check_idle_shutdown()
+                .expect("HeartbeatLost during idle quiescence must yield FailedClosed");
+            tx_sender.join().unwrap();
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+        }
+
+        // 4. FatalStorageFencing arrives DURING check_idle_shutdown() quiescence check.
+        {
+            let (mut sess, control, storage, _, clock, os_released) =
+                build_unit_session(DaemonMode::Auto, 0, DbSingletonOwnership::VerifiedOwned);
+            let enter_bar = Arc::new(TimedBarrier::new(2, "ut_08_idle_fencing_enter"));
+            let sent_bar = Arc::new(TimedBarrier::new(2, "ut_08_idle_fencing_sent"));
+            let enter_hook = Arc::clone(&enter_bar);
+            let sent_hook = Arc::clone(&sent_bar);
+            let ctl_sender = control.clone();
+            storage
+                .list_locks_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    enter_hook.wait();
+                    sent_hook.wait();
+                    Ok(vec![])
+                }));
+            let tx_sender = thread::spawn(move || {
+                enter_bar.wait();
+                ctl_sender.signal_fatal_fencing("fencing_mid_idle_quiescence");
+                sent_bar.wait();
+            });
+            clock.advance_secs(901);
+            let res = sess
+                .check_idle_shutdown()
+                .expect("FatalStorageFencing during idle quiescence must yield FailedClosed");
+            tx_sender.join().unwrap();
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+        }
+
+        // 5. Fatal Event arrives AFTER check_quiescent() / RIGHT BEFORE finish_stop_after_quiescence() cleanup.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::HeartbeatLost(
+                    "hb_lost_before_finish_stop".to_string(),
+                ))
+                .unwrap();
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("finish_stop_after_quiescence must abort Stopped on fatal event");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+        }
+
+        // 6. Real HeartbeatHandle sends HeartbeatLost before hb.stop_and_join() returns inside cleanup_canonical().
+        {
+            let (mut sess, control, storage, transport, clock, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let hb_in_renew = Arc::new(TimedBarrier::new(2, "ut_08_hb_in_renew"));
+            let unblock_hb = Arc::new(TimedBarrier::new(2, "ut_08_hb_unblock"));
+            let hb_in_renew_hook = Arc::clone(&hb_in_renew);
+            let unblock_hb_hook = Arc::clone(&unblock_hb);
+            storage
+                .renew_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    hb_in_renew_hook.wait();
+                    unblock_hb_hook.wait();
+                    Err(AppError::Conflict {
+                        kind: "STALE_FENCING_TOKEN".to_string(),
+                        message: "heartbeat lost right at cleanup boundary".to_string(),
+                    })
+                }));
+            let unblock_in_cleanup = Arc::clone(&unblock_hb);
+            transport
+                .stop_cleanup_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    unblock_in_cleanup.wait();
+                }));
+
+            let hb = HeartbeatHandle::spawn(
+                Arc::clone(&storage) as Arc<dyn StoragePort>,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                sess.owner_id.clone(),
+                sess.fencing_token,
+                30,
+                Duration::from_millis(1),
+                control.inner.control_tx.clone(),
+            )
+            .unwrap();
+            sess.heartbeat = Some(hb);
+            hb_in_renew.wait();
+
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("HeartbeatLost joined in cleanup_canonical must escalate FailedClosed");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+        }
+
+        // 7. FatalStorageFencing emitted during cleanup_canonical (after Step 1 transport.stop_and_cleanup starts) before DB release.
+        {
+            let (mut sess, control, storage, transport, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let ctl_hook = control.clone();
+            transport
+                .stop_cleanup_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    ctl_hook.signal_fatal_fencing("fencing_lost_inside_cleanup");
+                }));
+
+            let res = sess.finish_stop_after_quiescence(&control).expect(
+                "FatalStorageFencing observed in cleanup_canonical must prevent DB release",
+            );
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "fencing_lost_inside_cleanup"));
+        }
+
+        // 8. Clean VerifiedOwned exit without any Fatal Event keeps canonical cleanup order and releases DB exactly once.
+        {
+            let (mut sess, control, storage, transport, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy))
+                .unwrap();
+
+            assert_eq!(sess.run_until_stopped(None), DaemonState::Stopped);
+            assert_eq!(
+                sess.last_shutdown_outcome(),
+                Some(ShutdownOutcome::StoppedCleanly)
+            );
+            assert!(sess.cleanup_errors().is_empty());
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(transport
+                .events
+                .lock()
+                .unwrap()
+                .contains(&"stop_and_cleanup"));
+        }
+    }
+
+    #[test]
+    fn ut_09_aud22_02_boot_pre_ready_fatal_fencing_and_normal_release() {
+        let test_identity = |tag: &str| ProfileIdentityRef {
+            profile_hash: format!("hash_{tag}"),
+            canonical_db_path: PathBuf::from(format!("{tag}.db")),
+            runtime_dir: PathBuf::from(format!("{tag}_dir")),
+            lock_file_path: PathBuf::from(format!("{tag}_dir/singleton.lock")),
+            mutex_name: format!("Global\\{tag}"),
+            pipe_name: format!("\\\\.\\pipe\\{tag}"),
+            db_path_sha256: "0".repeat(64),
+        };
+
+        // 1 & 2. Step 10 (run_startup_recovery) fatal fencing -> FailedClosed + 0 DB releases.
+        for fatal_kind in ["STALE_SINGLETON_FENCING", "LOCK_OWNERSHIP_UNCERTAIN"] {
+            let storage = Arc::new(UnitStubStorage::new());
+            let api = Arc::new(UnitStubApi::new());
+            let fk = fatal_kind.to_string();
+            api.harness_recovery_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    Err(AppError::Conflict {
+                        kind: fk,
+                        message: "simulated step 10 fatal singleton fencing".to_string(),
+                    })
+                }));
+            let transport = Arc::new(UnitTransport::new());
+            let clock = Arc::new(UnitFixedClock::new());
+            let os_released = Arc::new(AtomicUsize::new(0));
+            let os_port: Arc<dyn OsSingletonPort> = Arc::new(UnitOsPort {
+                released: Arc::clone(&os_released),
+            });
+            let st_open = Arc::clone(&storage);
+            let api_open = Arc::clone(&api);
+            let fail = OwnedDaemonSession::boot_with_hooks(
+                DaemonConfig::default(),
+                test_identity(fatal_kind),
+                101,
+                1_700_000_000_000,
+                os_port,
+                transport,
+                clock,
+                None,
+                None,
+                None,
+                Box::new(move |_| Ok((st_open, api_open, Box::new(|_, _| {})))),
+            )
+            .err()
+            .expect("Step 10 fatal fencing must fail closed");
+            assert_eq!(fail.state, DaemonState::FailedClosed);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+        }
+
+        // 3 & 4. Step 10.5 (seed_runtime) fatal fencing -> FailedClosed + 0 DB releases.
+        for fatal_kind in ["STALE_SINGLETON_FENCING", "LOCK_OWNERSHIP_UNCERTAIN"] {
+            let storage = Arc::new(UnitStubStorage::new());
+            let api = Arc::new(UnitStubApi::new());
+            let transport = Arc::new(UnitTransport::new());
+            let clock = Arc::new(UnitFixedClock::new());
+            let os_released = Arc::new(AtomicUsize::new(0));
+            let os_port: Arc<dyn OsSingletonPort> = Arc::new(UnitOsPort {
+                released: Arc::clone(&os_released),
+            });
+            let st_open = Arc::clone(&storage);
+            let api_open = Arc::clone(&api);
+            let fk = fatal_kind.to_string();
+            let fail = OwnedDaemonSession::boot_with_hooks(
+                DaemonConfig::default(),
+                test_identity(fatal_kind),
+                102,
+                1_700_000_000_000,
+                os_port,
+                transport,
+                clock,
+                None,
+                None,
+                Some(Box::new(move || {
+                    Err(AppError::Conflict {
+                        kind: fk,
+                        message: "simulated step 10.5 fatal singleton fencing".to_string(),
+                    })
+                })),
+                Box::new(move |_| Ok((st_open, api_open, Box::new(|_, _| {})))),
+            )
+            .err()
+            .expect("Step 10.5 fatal fencing must fail closed");
+            assert_eq!(fail.state, DaemonState::FailedClosed);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+        }
+
+        // 5. Boot cleanup observes HeartbeatLost from Step 8 HeartbeatHandle -> FailedClosed + 0 DB releases.
+        {
+            let storage = Arc::new(UnitStubStorage::new());
+            let api = Arc::new(UnitStubApi::new());
+            let transport = Arc::new(UnitTransport::new());
+            let clock = Arc::new(UnitFixedClock::new());
+            let os_released = Arc::new(AtomicUsize::new(0));
+            let os_port: Arc<dyn OsSingletonPort> = Arc::new(UnitOsPort {
+                released: Arc::clone(&os_released),
+            });
+
+            let hb_in_renew = Arc::new(TimedBarrier::new(2, "ut_09_boot_hb_in_renew"));
+            let unblock_hb = Arc::new(TimedBarrier::new(2, "ut_09_boot_hb_unblock"));
+            let hb_in_renew_hook = Arc::clone(&hb_in_renew);
+            let unblock_hb_hook = Arc::clone(&unblock_hb);
+            storage
+                .renew_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    hb_in_renew_hook.wait();
+                    unblock_hb_hook.wait();
+                    Err(AppError::Conflict {
+                        kind: "STALE_FENCING_TOKEN".to_string(),
+                        message: "boot heartbeat lost".to_string(),
+                    })
+                }));
+            let unblock_cleanup = Arc::clone(&unblock_hb);
+            transport
+                .stop_cleanup_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    unblock_cleanup.wait();
+                }));
+
+            let st_open = Arc::clone(&storage);
+            let api_open = Arc::clone(&api);
+            let fail = OwnedDaemonSession::boot_with_hooks(
+                DaemonConfig {
+                    heartbeat_interval_secs: 1,
+                    ..DaemonConfig::default()
+                },
+                test_identity("boot_hb_lost"),
+                103,
+                1_700_000_000_000,
+                os_port,
+                transport,
+                clock,
+                None,
+                None,
+                Some(Box::new(move || {
+                    hb_in_renew.wait();
+                    Err(AppError::Configuration {
+                        message: "normal seed config fail after heartbeat entered renew".into(),
+                    })
+                })),
+                Box::new(move |_| Ok((st_open, api_open, Box::new(|_, _| {})))),
+            )
+            .err()
+            .expect("boot with HeartbeatLost must fail closed");
+            assert_eq!(fail.state, DaemonState::FailedClosed);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(fail
+                .cleanup_errors
+                .iter()
+                .any(|e| e.contains("boot heartbeat lost")));
+        }
+
+        // 6 & 7. Normal pre-ready Configuration & Storage failures while VerifiedOwned preserve 1 DB release.
+        for normal_err in [
+            AppError::Configuration {
+                message: "simulated seed configuration failure".to_string(),
+            },
+            AppError::Storage {
+                operation: "seed_builtin_catalog".to_string(),
+                message: "simulated seed storage failure".to_string(),
+            },
+        ] {
+            let storage = Arc::new(UnitStubStorage::new());
+            let api = Arc::new(UnitStubApi::new());
+            let transport = Arc::new(UnitTransport::new());
+            let clock = Arc::new(UnitFixedClock::new());
+            let os_released = Arc::new(AtomicUsize::new(0));
+            let os_port: Arc<dyn OsSingletonPort> = Arc::new(UnitOsPort {
+                released: Arc::clone(&os_released),
+            });
+            let st_open = Arc::clone(&storage);
+            let api_open = Arc::clone(&api);
+            let err_to_ret = normal_err.clone();
+            let fail = OwnedDaemonSession::boot_with_hooks(
+                DaemonConfig {
+                    heartbeat_interval_secs: 60,
+                    ..DaemonConfig::default()
+                },
+                test_identity("normal_preready"),
+                104,
+                1_700_000_000_000,
+                os_port,
+                transport,
+                clock,
+                None,
+                None,
+                Some(Box::new(move || Err(err_to_ret))),
+                Box::new(move |_| Ok((st_open, api_open, Box::new(|_, _| {})))),
+            )
+            .err()
+            .expect("normal seed failure must return BootFailure");
+            assert_eq!(fail.state, DaemonState::FailedClosed);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn ut_10_aud22_04_safe_error_projection_code_sanitization() {
+        let too_long = "A".repeat(65);
+        let malicious_inputs = [
+            "",
+            too_long.as_str(),
+            "LINE1\nLINE2",
+            "TAB\tINJECTION",
+            "C:\\Users\\alice\\runtime.db",
+            "/var/lib/gantry/runtime.db",
+            "SELECT * FROM execution_locks",
+            "CODE_UNICODE_한글",
+            "{\"injected\":\"field\"}",
+        ];
+
+        for bad in &malicious_inputs {
+            let cases = [
+                AppError::Conflict {
+                    kind: (*bad).to_string(),
+                    message: "raw message".to_string(),
+                },
+                AppError::Storage {
+                    operation: (*bad).to_string(),
+                    message: "raw message".to_string(),
+                },
+                AppError::Filesystem {
+                    operation: (*bad).to_string(),
+                    message: "raw message".to_string(),
+                },
+                AppError::PolicyViolation {
+                    rule: (*bad).to_string(),
+                    message: "raw message".to_string(),
+                },
+                AppError::NotFound {
+                    entity: (*bad).to_string(),
+                    id: "raw_id".to_string(),
+                },
+            ];
+            for err in &cases {
+                let proj = project_safe_error(err);
+                assert_eq!(proj.error_code, "UNSPECIFIED_CODE", "input={bad:?}");
+                assert!(proj.summary.contains("UNSPECIFIED_CODE"));
+                assert!(!proj.summary.contains("runtime.db"));
+                assert!(!proj.summary.contains("SELECT"));
+                assert!(!proj.summary.contains("injected"));
+                assert!(!proj.summary.contains("raw message"));
+            }
+        }
+
+        // Valid public error codes (including exact 64-byte identifier) must remain intact.
+        let exact_64 = "A".repeat(64);
+        for valid in [
+            "SINGLETON_OWNER_ALIVE",
+            "NON_SINGLETON_LOCK_UNEXPIRED",
+            "SINGLETON_ALREADY_HELD",
+            "STALE_SINGLETON_FENCING",
+            "LOCK_OWNERSHIP_UNCERTAIN",
+            "MALFORMED_EXECUTION_LOCK",
+            "daemon.boot:v2-check",
+            exact_64.as_str(),
+        ] {
+            let proj = project_safe_error(&AppError::Conflict {
+                kind: valid.to_string(),
+                message: "raw secret".to_string(),
+            });
+            assert_eq!(proj.error_code, valid);
+            assert_eq!(proj.summary, format!("conflict: {valid}"));
+        }
+    }
+
+    #[test]
+    fn ut_11_reaud22_01_linearized_release_gate_open_releasing_sealed_and_channel_fail() {
+        // 1. Fatal reason recorded directly in Open ownership_gate BEFORE release approval -> 0 DB releases.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            {
+                let mut gate = control.inner.ownership_gate.lock().unwrap();
+                gate.fatal_reason = Some("gate_recorded_before_release".to_string());
+            }
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("fatal reason in gate must fail closed");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+            assert_eq!(
+                control.ownership_gate_phase_for_test(),
+                Ok((DbReleaseGatePhase::Sealed, true))
+            );
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "gate_recorded_before_release"));
+        }
+
+        // 2. HeartbeatLost observed BEFORE release approval -> 0 DB releases.
+        {
+            let (mut sess, control, storage, transport, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let tx_cleanup = control.inner.control_tx.clone();
+            transport
+                .stop_cleanup_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    tx_cleanup
+                        .send(DaemonControlEvent::HeartbeatLost(
+                            "hb_lost_before_release_gate".to_string(),
+                        ))
+                        .unwrap();
+                }));
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("HeartbeatLost before release gate must fail closed");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                control.ownership_gate_phase_for_test(),
+                Ok((DbReleaseGatePhase::Sealed, true))
+            );
+        }
+
+        // 3. FatalStorageFencing observed BEFORE release approval -> 0 DB releases.
+        {
+            let (mut sess, control, storage, transport, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let ctl_hook = control.clone();
+            transport
+                .stop_cleanup_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    ctl_hook.signal_fatal_fencing("fencing_before_release_gate");
+                }));
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("FatalStorageFencing before release gate must fail closed");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                control.ownership_gate_phase_for_test(),
+                Ok((DbReleaseGatePhase::Sealed, true))
+            );
+        }
+
+        // 4. Concurrent race right across the observe_fatal_events_during_cleanup <-> release boundary:
+        //    Every interleaving MUST linearize cleanly to EITHER pre-release block (0 releases)
+        //    OR post-authorization fatal escalation (1 honest release + POST_RELEASE_FATAL_FENCING + FailedClosed).
+        //    ZERO silent drops or StoppedCleanly!
+        for iter in 0..40 {
+            let (mut sess, control, storage, transport, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let bar = Arc::new(TimedBarrier::new(2, "ut_11_boundary_race"));
+            let bar_hook = Arc::clone(&bar);
+            transport
+                .stop_cleanup_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    bar_hook.wait();
+                }));
+            let ctl_sig = control.clone();
+            let reason = format!("concurrent_boundary_fatal_{iter}");
+            let reason_sig = reason.clone();
+            let t = thread::spawn(move || {
+                bar.wait();
+                ctl_sig.signal_fatal_fencing(reason_sig);
+            });
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("concurrent fatal race must never return Err");
+            t.join().unwrap();
+
+            assert_eq!(os_released.load(Ordering::SeqCst), 1, "iter={iter}");
+            assert_eq!(
+                control.ownership_gate_phase_for_test(),
+                Ok((DbReleaseGatePhase::Sealed, true)),
+                "iter={iter}"
+            );
+
+            let releases = storage.release_singleton_calls.load(Ordering::SeqCst);
+            if releases == 0 {
+                // Linearized BEFORE release authorization: FailedClosed + 0 releases.
+                assert_eq!(res, Some(DaemonState::FailedClosed), "iter={iter}");
+                assert_eq!(
+                    control.current_state(),
+                    DaemonState::FailedClosed,
+                    "iter={iter}"
+                );
+                assert_eq!(sess.last_shutdown_outcome(), None, "iter={iter}");
+                assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+                assert!(sess.cleanup_errors().iter().any(|e| e == &reason));
+            } else {
+                assert_eq!(releases, 1);
+                assert_eq!(sess.db_ownership, DbSingletonOwnership::NotHeld);
+                let post_reasons = control.post_release_fatal_reasons_for_test().unwrap();
+                assert!(
+                    post_reasons.iter().any(|r| r == &reason),
+                    "iter={iter}, post_reasons={post_reasons:?}"
+                );
+                let diags = sess.runtime_diagnostics();
+                assert!(
+                    diags
+                        .iter()
+                        .any(|d| d.error_code == POST_RELEASE_FATAL_FENCING_CODE),
+                    "iter={iter}, diags={diags:?}"
+                );
+                // Either linearized DURING release (FailedClosed + signal_fatal_fencing.during_release)
+                // or AFTER gate sealed (Stopped + signal_fatal_fencing.post_release).
+                if diags
+                    .iter()
+                    .any(|d| d.source == "signal_fatal_fencing.during_release")
+                {
+                    assert_eq!(res, Some(DaemonState::FailedClosed), "iter={iter}");
+                    assert_eq!(
+                        control.current_state(),
+                        DaemonState::FailedClosed,
+                        "iter={iter}"
+                    );
+                    assert_eq!(sess.last_shutdown_outcome(), None, "iter={iter}");
+                } else {
+                    assert_eq!(res, Some(DaemonState::Stopped), "iter={iter}");
+                    assert!(diags
+                        .iter()
+                        .any(|d| d.source == "signal_fatal_fencing.post_release"));
+                }
+            }
+        }
+
+        // 5. Gate in DbReleaseGatePhase::Releasing: signal_fatal_fencing() runs INSIDE release_singleton_lock_in_place(),
+        //    linearizes deterministically, records post-release diagnostic, and prevents StoppedCleanly.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let entered_bar = Arc::new(TimedBarrier::new(2, "ut_11_releasing_entered"));
+            let signaled_bar = Arc::new(TimedBarrier::new(2, "ut_11_releasing_signaled"));
+            let entered_hook = Arc::clone(&entered_bar);
+            let signaled_hook = Arc::clone(&signaled_bar);
+            storage
+                .release_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    entered_hook.wait();
+                    signaled_hook.wait();
+                    Ok(())
+                }));
+
+            let ctl_sig = control.clone();
+            let helper = thread::spawn(move || {
+                entered_bar.wait();
+                assert_eq!(
+                    ctl_sig.ownership_gate_phase_for_test(),
+                    Ok((DbReleaseGatePhase::Releasing, true))
+                );
+                ctl_sig.signal_fatal_fencing("fencing_during_release");
+                signaled_bar.wait();
+            });
+
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("fatal during release must escalate to FailedClosed");
+            helper.join().unwrap();
+
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::NotHeld);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                control.ownership_gate_phase_for_test(),
+                Ok((DbReleaseGatePhase::Sealed, true))
+            );
+            assert_eq!(
+                control.post_release_fatal_reasons_for_test().unwrap(),
+                vec!["fencing_during_release".to_string()]
+            );
+            let diags = sess.runtime_diagnostics();
+            assert!(diags.iter().any(|d| {
+                d.source == "signal_fatal_fencing.during_release"
+                    && d.error_code == POST_RELEASE_FATAL_FENCING_CODE
+            }));
+        }
+
+        // 6. Gate in DbReleaseGatePhase::Sealed AFTER completed release: signal_fatal_fencing()
+        //    preserves Completed release (1 call) and records post-release diagnostic explicitly (no silent drop).
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("clean VerifiedOwned shutdown must succeed");
+            assert_eq!(res, Some(DaemonState::Stopped));
+            assert_eq!(
+                sess.last_shutdown_outcome(),
+                Some(ShutdownOutcome::StoppedCleanly)
+            );
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                control.ownership_gate_phase_for_test(),
+                Ok((DbReleaseGatePhase::Sealed, true))
+            );
+
+            control.signal_fatal_fencing("fencing_after_sealed");
+            assert_eq!(control.current_state(), DaemonState::Stopped);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                control.post_release_fatal_reasons_for_test().unwrap(),
+                vec!["fencing_after_sealed".to_string()]
+            );
+            let diags = sess.runtime_diagnostics();
+            assert!(diags.iter().any(|d| {
+                d.source == "signal_fatal_fencing.post_release"
+                    && d.error_code == POST_RELEASE_FATAL_FENCING_CODE
+            }));
+        }
+
+        // 7. VerifiedOwned clean shutdown with zero Fatal Events preserves exact 1 DB release and 0 diagnostics.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            control
+                .inner
+                .control_tx
+                .send(DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy))
+                .unwrap();
+            assert_eq!(sess.run_until_stopped(None), DaemonState::Stopped);
+            assert_eq!(
+                sess.last_shutdown_outcome(),
+                Some(ShutdownOutcome::StoppedCleanly)
+            );
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(sess.cleanup_errors().is_empty());
+            assert!(sess.runtime_diagnostics().is_empty());
+            assert_eq!(
+                control.ownership_gate_phase_for_test(),
+                Ok((DbReleaseGatePhase::Sealed, true))
+            );
+        }
+
+        // 8. Control channel send() failure still persists gate.fatal_reason + records safe diagnostic
+        //    AND blocks DB release (0 calls) during cleanup.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            // Drop the original receiver so `control_tx.send(...)` fails with SendError.
+            let (_dummy_tx, dummy_rx) = mpsc::channel();
+            sess.control_rx = dummy_rx;
+
+            control.signal_fatal_fencing("fencing_when_channel_closed");
+            let diags = sess.runtime_diagnostics();
+            assert!(diags.iter().any(|d| {
+                d.source == "signal_fatal_fencing.channel_disconnected"
+                    && d.error_code == CONTROL_CHANNEL_DISCONNECTED_CODE
+            }));
+
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("gate fatal reason must block release even after channel failure");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == "fencing_when_channel_closed"));
+        }
+    }
+
+    #[test]
+    fn ut_12_reaud22_02_ownership_gate_mutex_poison_fail_closed() {
+        const RAW_PANIC_SECRET: &str = "SECRET_PANIC_PAYLOAD_C:\\secret\\runtime.db";
+
+        let poison_ownership_gate = |control: &DaemonControlRef| {
+            let ctl = control.clone();
+            let err = thread::spawn(move || {
+                let _guard = ctl.inner.ownership_gate.lock().unwrap();
+                panic!("{RAW_PANIC_SECRET}");
+            })
+            .join()
+            .expect_err("helper thread must panic to poison ownership_gate");
+            drop(err);
+        };
+
+        // Case A: Poison observed via pop_pending_or_channel_fatal_event() during RefuseIfBusy control event.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            poison_ownership_gate(&control);
+
+            let res = sess
+                .process_control_event(DaemonControlEvent::Shutdown(ShutdownMode::RefuseIfBusy))
+                .expect("poisoned ownership_gate must fail closed without Err");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == OWNERSHIP_GATE_POISONED_REASON));
+            assert!(sess
+                .runtime_diagnostics()
+                .iter()
+                .any(|d| d.error_code == OWNERSHIP_GATE_POISONED_CODE));
+            for err_msg in sess.cleanup_errors() {
+                assert!(!err_msg.contains("SECRET_PANIC_PAYLOAD"));
+                assert!(!err_msg.contains("runtime.db"));
+            }
+            for diag in sess.runtime_diagnostics() {
+                assert!(!diag.summary.contains("SECRET_PANIC_PAYLOAD"));
+                assert!(!diag.summary.contains("runtime.db"));
+            }
+        }
+
+        // Case B: Poison injected AFTER finish_stop_after_quiescence() pre-drain, so
+        // observe_fatal_events_during_cleanup() directly encounters Err(PoisonError).
+        {
+            let (mut sess, control, storage, transport, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            let ctl_hook = control.clone();
+            transport
+                .stop_cleanup_hooks
+                .lock()
+                .unwrap()
+                .push_back(Box::new(move || {
+                    poison_ownership_gate(&ctl_hook);
+                }));
+
+            let res = sess.finish_stop_after_quiescence(&control).expect(
+                "poisoned ownership_gate in observe_fatal_events_during_cleanup must fail closed",
+            );
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(control.current_state(), DaemonState::FailedClosed);
+            assert_eq!(sess.db_ownership, DbSingletonOwnership::LostOrUncertain);
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert_eq!(sess.last_shutdown_outcome(), None);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .any(|e| e == OWNERSHIP_GATE_POISONED_REASON));
+            assert!(sess
+                .runtime_diagnostics()
+                .iter()
+                .any(|d| d.error_code == OWNERSHIP_GATE_POISONED_CODE));
+            for err_msg in sess.cleanup_errors() {
+                assert!(!err_msg.contains("SECRET_PANIC_PAYLOAD"));
+                assert!(!err_msg.contains("runtime.db"));
+            }
+        }
+
+        // Case C: signal_fatal_fencing() on poisoned gate records safe diagnostic, forwards fail-closed signal, and does not panic.
+        {
+            let (mut sess, control, storage, _, _, os_released) =
+                build_unit_session(DaemonMode::Explicit, 0, DbSingletonOwnership::VerifiedOwned);
+            poison_ownership_gate(&control);
+            control.signal_fatal_fencing("caller_after_poison");
+            assert!(control.runtime_diagnostics().iter().any(|d| {
+                d.source == "signal_fatal_fencing.gate_poisoned"
+                    && d.error_code == OWNERSHIP_GATE_POISONED_CODE
+            }));
+
+            let res = sess
+                .finish_stop_after_quiescence(&control)
+                .expect("poisoned gate signal must fail closed");
+            assert_eq!(res, Some(DaemonState::FailedClosed));
+            assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(os_released.load(Ordering::SeqCst), 1);
+            assert!(sess
+                .cleanup_errors()
+                .iter()
+                .all(|e| !e.contains("SECRET_PANIC_PAYLOAD") && !e.contains("runtime.db")));
+        }
     }
 }

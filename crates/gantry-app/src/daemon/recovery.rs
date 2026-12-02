@@ -41,7 +41,7 @@ impl StartupRecoveryCoordinator {
             }
             let expires_at = UtcTimestamp::parse_rfc3339(&lock.expires_at).map_err(|err| {
                 AppError::Conflict {
-                    kind: "LOCK_OWNERSHIP_UNCERTAIN".to_string(),
+                    kind: "MALFORMED_EXECUTION_LOCK".to_string(),
                     message: format!(
                         "non-singleton lock '{}' has malformed expires_at '{}': {err}",
                         lock.resource_key, lock.expires_at

@@ -1,12 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Duration as ChronoDuration;
-use gantry_app::daemon::{DaemonControlEvent, ExternalStopSignal, SeedRuntimeFn, ShutdownPhase};
+use gantry_app::daemon::{
+    DaemonControlEvent, DaemonControlRef, ExternalStopSignal, SeedRuntimeFn, ShutdownPhase,
+};
 use gantry_app::{
     AppError, AppResult, ClockPort, DaemonBootContext, DaemonConfig, DaemonControlHandle,
     DaemonMode, DaemonState, DaemonTransportHook, ExecutionLockInfo, OsSingletonGuard,
@@ -40,6 +42,116 @@ impl VirtualClock {
 impl ClockPort for VirtualClock {
     fn now_utc(&self) -> UtcTimestamp {
         *self.0.lock().unwrap()
+    }
+}
+
+struct TimedBarrier {
+    parties: usize,
+    label: &'static str,
+    state: Mutex<(usize, usize, bool)>,
+    cv: Condvar,
+}
+
+impl TimedBarrier {
+    fn new(parties: usize, label: &'static str) -> Self {
+        Self {
+            parties,
+            label,
+            state: Mutex::new((0, 0, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
+        let mut g = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(_) => panic!(
+                "TimedBarrier '{}' observed poisoned mutex after prior timeout",
+                self.label
+            ),
+        };
+        if g.2 {
+            let arrived = g.0;
+            drop(g);
+            panic!(
+                "TimedBarrier '{}' aborted after peer timeout ({}/{} arrived)",
+                self.label, arrived, self.parties
+            );
+        }
+        let gen = g.1;
+        g.0 += 1;
+        if g.0 >= self.parties {
+            g.0 = 0;
+            g.1 = gen + 1;
+            self.cv.notify_all();
+            return;
+        }
+        while g.1 == gen {
+            if g.2 {
+                let arrived = g.0;
+                drop(g);
+                panic!(
+                    "TimedBarrier '{}' aborted after peer timeout ({}/{} arrived)",
+                    self.label, arrived, self.parties
+                );
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let arrived = g.0;
+                g.2 = true;
+                self.cv.notify_all();
+                drop(g);
+                panic!(
+                    "TimedBarrier '{}' timed out after {:?} ({}/{} arrived)",
+                    self.label, timeout, arrived, self.parties
+                );
+            }
+            let (next_guard, res) = match self.cv.wait_timeout(g, remaining) {
+                Ok(v) => v,
+                Err(_) => panic!(
+                    "TimedBarrier '{}' observed poisoned mutex while waiting",
+                    self.label
+                ),
+            };
+            g = next_guard;
+            if g.2 {
+                let arrived = g.0;
+                drop(g);
+                panic!(
+                    "TimedBarrier '{}' aborted after peer timeout ({}/{} arrived)",
+                    self.label, arrived, self.parties
+                );
+            }
+            if res.timed_out() && g.1 == gen {
+                let arrived = g.0;
+                g.2 = true;
+                self.cv.notify_all();
+                drop(g);
+                panic!(
+                    "TimedBarrier '{}' timed out after {:?} ({}/{} arrived)",
+                    self.label, timeout, arrived, self.parties
+                );
+            }
+        }
+    }
+}
+
+fn wait_until_state(ctl: &DaemonControlRef, expected: DaemonState, timeout: Duration, stage: &str) {
+    let start = Instant::now();
+    loop {
+        let actual = ctl.state();
+        if actual == expected {
+            return;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            panic!(
+                "wait_until_state timed out at stage '{stage}': expected={expected:?}, actual={actual:?}, elapsed={elapsed:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -121,6 +233,7 @@ struct RecordingTransport {
     fail_serve: AtomicBool,
     is_serving: AtomicBool,
     cleanups: AtomicUsize,
+    begin_draining_notify: Mutex<Option<mpsc::Sender<()>>>,
     resume_ready_notify: Mutex<Option<mpsc::Sender<()>>>,
 }
 
@@ -132,8 +245,13 @@ impl RecordingTransport {
             fail_serve: AtomicBool::new(false),
             is_serving: AtomicBool::new(false),
             cleanups: AtomicUsize::new(0),
+            begin_draining_notify: Mutex::new(None),
             resume_ready_notify: Mutex::new(None),
         }
+    }
+
+    fn set_begin_draining_notify(&self, tx: mpsc::Sender<()>) {
+        *self.begin_draining_notify.lock().unwrap() = Some(tx);
     }
 
     fn set_resume_ready_notify(&self, tx: mpsc::Sender<()>) {
@@ -166,11 +284,14 @@ impl DaemonTransportHook for RecordingTransport {
 
     fn begin_draining(&self) {
         self.events.lock().unwrap().push("begin_draining");
+        if let Some(tx) = &*self.begin_draining_notify.lock().unwrap() {
+            let _ = tx.send(());
+        }
     }
 
     fn resume_ready(&self) {
         self.events.lock().unwrap().push("resume_ready");
-        if let Some(tx) = self.resume_ready_notify.lock().unwrap().take() {
+        if let Some(tx) = &*self.resume_ready_notify.lock().unwrap() {
             let _ = tx.send(());
         }
     }
@@ -182,6 +303,8 @@ impl DaemonTransportHook for RecordingTransport {
     }
 }
 
+type ReleaseSingletonHook = Box<dyn FnOnce() + Send>;
+
 struct MockStorage {
     locks: Mutex<HashMap<String, ExecutionLockInfo>>,
     fail_renew_after: Mutex<Option<usize>>,
@@ -189,6 +312,7 @@ struct MockStorage {
     release_singleton_calls: AtomicUsize,
     fail_release_singleton: AtomicBool,
     list_locks_hooks: Mutex<VecDeque<ListLocksHook>>,
+    release_hooks: Mutex<VecDeque<ReleaseSingletonHook>>,
     list_locks_calls: AtomicUsize,
 }
 
@@ -201,6 +325,7 @@ impl MockStorage {
             release_singleton_calls: AtomicUsize::new(0),
             fail_release_singleton: AtomicBool::new(false),
             list_locks_hooks: Mutex::new(VecDeque::new()),
+            release_hooks: Mutex::new(VecDeque::new()),
             list_locks_calls: AtomicUsize::new(0),
         }
     }
@@ -569,6 +694,10 @@ impl StoragePort for MockStorage {
         now_utc: &str,
     ) -> AppResult<()> {
         self.release_singleton_calls.fetch_add(1, Ordering::SeqCst);
+        let hook = self.release_hooks.lock().unwrap().pop_front();
+        if let Some(hook) = hook {
+            hook();
+        }
         if self.fail_release_singleton.load(Ordering::SeqCst) {
             return Err(AppError::Storage {
                 operation: "release_singleton_lock_in_place".into(),
@@ -1727,9 +1856,12 @@ fn group_e_and_g_heartbeat_shutdown_drain_timeout_and_virtual_idle() {
         let clock_adv = Arc::clone(&clock);
         let ctl_adv = ctl.clone();
         let adv_thread = thread::spawn(move || {
-            while ctl_adv.state() != DaemonState::Draining {
-                thread::sleep(Duration::from_millis(5));
-            }
+            wait_until_state(
+                &ctl_adv,
+                DaemonState::Draining,
+                Duration::from_secs(5),
+                "group_e_and_g_wait_draining",
+            );
             clock_adv.advance_secs(31);
         });
         let drain_err = sess
@@ -2083,6 +2215,9 @@ fn b2_1_admission_gate_concurrency_and_drain_handover() {
     let st_c = Arc::clone(&storage);
     let api_c = Arc::clone(&api);
 
+    let (drain_tx, drain_rx) = mpsc::channel();
+    transport.set_begin_draining_notify(drain_tx);
+
     let mut sess = OwnedDaemonSession::boot(
         DaemonConfig {
             heartbeat_interval_secs: 60,
@@ -2131,10 +2266,15 @@ fn b2_1_admission_gate_concurrency_and_drain_handover() {
 
     let ctl_rel = ctl.clone();
     let releaser = thread::spawn(move || {
-        while ctl_rel.state() != DaemonState::Draining {
-            thread::sleep(Duration::from_millis(5));
-        }
-        thread::sleep(Duration::from_millis(20));
+        wait_until_state(
+            &ctl_rel,
+            DaemonState::Draining,
+            Duration::from_secs(5),
+            "b2_1_admission_gate_wait_draining",
+        );
+        drain_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("b2_1_admission_gate begin_draining timeout");
         drop(guard);
     });
 
@@ -2186,32 +2326,51 @@ fn b2_1_drain_timeout_generation_signal_retry_and_concurrent_stop() {
         )
         .expect("boot");
 
+        let (drain_tx, drain_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        transport.set_begin_draining_notify(drain_tx);
+        transport.set_resume_ready_notify(resume_tx);
+
         let ctl = sess.control_handle().unwrap();
         ctl.set_active_workers(1);
 
-        // Fire external signal (gen 1) and also simulate repeated Ctrl+C during Drain (gen 2),
-        // then advance virtual clock > 30s to force Drain timeout, verify Ready recovery without
-        // looping infinitely on stale signals, then notify gen 3 after clearing workers.
+        // Fire external signal (gen 1), deterministically wait for begin_draining, then emit gen 2 during Drain,
+        // advance virtual clock > 30s to force timeout, synchronize on resume_ready, consume gen 2 deterministically,
+        // verify daemon remains Ready without looping infinitely on stale signals, then notify gen 3 cleanly.
         signal.notify();
 
         let ctl_t = ctl.clone();
         let clock_t = Arc::clone(&clock);
         let sig_t = Arc::clone(&signal);
         let driver = thread::spawn(move || {
-            while ctl_t.state() != DaemonState::Draining {
-                thread::sleep(Duration::from_millis(2));
-            }
+            let advance_until_resume = |stage: &str| {
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    clock_t.advance_secs(31);
+                    match resume_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(()) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < wait_deadline => {
+                            continue;
+                        }
+                        Err(err) => panic!(
+                            "b2_1_drain_timeout timed out at '{stage}' waiting for resume_ready: {err:?}"
+                        ),
+                    }
+                }
+            };
+
+            drain_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait first begin_draining timeout");
             // Repeated Ctrl+C while Draining must NOT force-stop; worker stays protected.
             sig_t.notify();
-            // Advance virtual clock past 30s so this Drain attempt times out once.
-            clock_t.advance_secs(31);
-            // Wait until daemon returns Ready (after timeout handling).
-            while ctl_t.state() != DaemonState::Ready {
-                thread::sleep(Duration::from_millis(2));
-            }
-            // Advance again in case gen 2 arrived right before attempt_gen=1 finished:
-            clock_t.advance_secs(31);
-            thread::sleep(Duration::from_millis(30));
+            // Advance virtual clock past 30s and synchronize explicitly on resume_ready channel.
+            advance_until_resume("first_drain_timeout");
+            // Gen 2 arrived strictly after attempt_gen=1 snapshot -> starts second Drain, which also times out.
+            drain_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait second begin_draining for gen 2 timeout");
+            advance_until_resume("second_drain_timeout_gen2");
             // Daemon MUST remain Ready once gen 1..2 are consumed (no infinite loop).
             assert_eq!(ctl_t.state(), DaemonState::Ready);
             // Retry cleanly once work is quiescent with a fresh signal.
@@ -2292,6 +2451,9 @@ fn b2_1_heartbeat_and_fencing_loss_during_drain_fail_closed() {
     let st_c = Arc::clone(&storage);
     let api_c = Arc::clone(&api);
 
+    let (drain_tx, drain_rx) = mpsc::channel();
+    transport.set_begin_draining_notify(drain_tx);
+
     let mut sess = OwnedDaemonSession::boot(
         DaemonConfig {
             heartbeat_interval_secs: 60,
@@ -2319,10 +2481,15 @@ fn b2_1_heartbeat_and_fencing_loss_during_drain_fail_closed() {
 
     let ctl_f = ctl.clone();
     let injector = thread::spawn(move || {
-        while ctl_f.state() != DaemonState::Draining {
-            thread::sleep(Duration::from_millis(2));
-        }
-        thread::sleep(Duration::from_millis(15));
+        wait_until_state(
+            &ctl_f,
+            DaemonState::Draining,
+            Duration::from_secs(5),
+            "b2_1_fatal_drain_wait_draining",
+        );
+        drain_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("b2_1_fatal_drain begin_draining timeout");
         ctl_f.signal_fatal_fencing("simulated fencing loss mid-drain");
     });
 
@@ -2492,10 +2659,10 @@ fn aud01_test_01_idle_auto_shutdown_vs_drain_promotion_busy_and_storage_error() 
         );
         let control = sess.control_handle().unwrap();
 
-        let idle_enter = Arc::new(Barrier::new(2));
-        let idle_proceed = Arc::new(Barrier::new(2));
-        let drain_enter = Arc::new(Barrier::new(2));
-        let drain_release = Arc::new(Barrier::new(2));
+        let idle_enter = Arc::new(TimedBarrier::new(2, "aud01_t01_a_idle_enter"));
+        let idle_proceed = Arc::new(TimedBarrier::new(2, "aud01_t01_a_idle_proceed"));
+        let drain_enter = Arc::new(TimedBarrier::new(2, "aud01_t01_a_drain_enter"));
+        let drain_release = Arc::new(TimedBarrier::new(2, "aud01_t01_a_drain_release"));
 
         {
             let ie = Arc::clone(&idle_enter);
@@ -2576,10 +2743,10 @@ fn aud01_test_01_idle_auto_shutdown_vs_drain_promotion_busy_and_storage_error() 
         );
         let control = sess.control_handle().unwrap();
 
-        let idle_enter = Arc::new(Barrier::new(2));
-        let idle_proceed = Arc::new(Barrier::new(2));
-        let drain_enter = Arc::new(Barrier::new(2));
-        let drain_release = Arc::new(Barrier::new(2));
+        let idle_enter = Arc::new(TimedBarrier::new(2, "aud01_t01_b_idle_enter"));
+        let idle_proceed = Arc::new(TimedBarrier::new(2, "aud01_t01_b_idle_proceed"));
+        let drain_enter = Arc::new(TimedBarrier::new(2, "aud01_t01_b_drain_enter"));
+        let drain_release = Arc::new(TimedBarrier::new(2, "aud01_t01_b_drain_release"));
 
         {
             let ie = Arc::clone(&idle_enter);
@@ -2677,8 +2844,8 @@ fn aud01_test_02b_1_refuse_if_busy_precheck_pass_then_queued_drain_promotion() {
 
         // Make Drain encounter a busy lock on Call #2 (RefuseIfBusy short-circuits without DB call).
         insert_active_non_singleton_lock(&storage, &clock, "change_request:aud01_2b1");
-        let drain_enter = Arc::new(Barrier::new(2));
-        let drain_release = Arc::new(Barrier::new(2));
+        let drain_enter = Arc::new(TimedBarrier::new(2, "aud01_t02b1_drain_enter"));
+        let drain_release = Arc::new(TimedBarrier::new(2, "aud01_t02b1_drain_release"));
         {
             let de = Arc::clone(&drain_enter);
             let dr = Arc::clone(&drain_release);
@@ -2755,8 +2922,15 @@ fn aud01_test_02b_1_refuse_if_busy_precheck_pass_then_queued_drain_promotion() {
 
         let worker_control = control.clone();
         let worker = thread::spawn(move || {
-            resume_rx.recv().unwrap();
-            assert_eq!(worker_control.state(), DaemonState::Ready);
+            resume_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("aud01_t02b1_b resume_ready timeout");
+            wait_until_state(
+                &worker_control,
+                DaemonState::Ready,
+                Duration::from_secs(5),
+                "aud01_t02b1_b_wait_ready",
+            );
             assert_eq!(
                 worker_control
                     .request_shutdown(ShutdownMode::Drain { timeout_secs: 30 })
@@ -2799,10 +2973,10 @@ fn aud01_test_02b_2_refuse_if_busy_in_flight_barrier_drain_promotion_busy_and_st
         );
         let control = sess.control_handle().unwrap();
 
-        let ref_enter = Arc::new(Barrier::new(2));
-        let ref_proceed = Arc::new(Barrier::new(2));
-        let drain_enter = Arc::new(Barrier::new(2));
-        let drain_release = Arc::new(Barrier::new(2));
+        let ref_enter = Arc::new(TimedBarrier::new(2, "aud01_t02b2_a_ref_enter"));
+        let ref_proceed = Arc::new(TimedBarrier::new(2, "aud01_t02b2_a_ref_proceed"));
+        let drain_enter = Arc::new(TimedBarrier::new(2, "aud01_t02b2_a_drain_enter"));
+        let drain_release = Arc::new(TimedBarrier::new(2, "aud01_t02b2_a_drain_release"));
 
         // Call #1 (precheck): Quiescent.
         storage.push_list_locks_hook(|_| Some(Ok(vec![])));
@@ -2888,10 +3062,10 @@ fn aud01_test_02b_2_refuse_if_busy_in_flight_barrier_drain_promotion_busy_and_st
         );
         let control = sess.control_handle().unwrap();
 
-        let ref_enter = Arc::new(Barrier::new(2));
-        let ref_proceed = Arc::new(Barrier::new(2));
-        let drain_enter = Arc::new(Barrier::new(2));
-        let drain_release = Arc::new(Barrier::new(2));
+        let ref_enter = Arc::new(TimedBarrier::new(2, "aud01_t02b2_b_ref_enter"));
+        let ref_proceed = Arc::new(TimedBarrier::new(2, "aud01_t02b2_b_ref_proceed"));
+        let drain_enter = Arc::new(TimedBarrier::new(2, "aud01_t02b2_b_drain_enter"));
+        let drain_release = Arc::new(TimedBarrier::new(2, "aud01_t02b2_b_drain_release"));
 
         // Call #1 (precheck): Quiescent.
         storage.push_list_locks_hook(|_| Some(Ok(vec![])));
@@ -2980,8 +3154,8 @@ fn aud01_test_02b_3_promotion_first_vs_rollback_first_deterministic() {
         );
         let control = sess.control_handle().unwrap();
 
-        let ref_enter = Arc::new(Barrier::new(2));
-        let ref_proceed = Arc::new(Barrier::new(2));
+        let ref_enter = Arc::new(TimedBarrier::new(2, "aud01_t02b3_o1_ref_enter"));
+        let ref_proceed = Arc::new(TimedBarrier::new(2, "aud01_t02b3_o1_ref_proceed"));
 
         storage.push_list_locks_hook(|_| Some(Ok(vec![])));
         {
@@ -3050,8 +3224,15 @@ fn aud01_test_02b_3_promotion_first_vs_rollback_first_deterministic() {
         let worker_control = control.clone();
         let worker_storage = Arc::clone(&storage);
         let worker = thread::spawn(move || {
-            resume_rx.recv().unwrap();
-            assert_eq!(worker_control.state(), DaemonState::Ready);
+            resume_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("aud01_t02b3_o2a resume_ready timeout");
+            wait_until_state(
+                &worker_control,
+                DaemonState::Ready,
+                Duration::from_secs(5),
+                "aud01_t02b3_o2a_wait_ready",
+            );
             worker_storage
                 .locks
                 .lock()
@@ -3088,7 +3269,7 @@ fn aud01_test_02b_3_promotion_first_vs_rollback_first_deterministic() {
             "aud01_t02b3_rb_refuse",
         );
         let control = sess.control_handle().unwrap();
-        let ref_checked = Arc::new(Barrier::new(2));
+        let ref_checked = Arc::new(TimedBarrier::new(2, "aud01_t02b3_o2b_ref_checked"));
 
         // Call #1 (precheck): Quiescent.
         storage.push_list_locks_hook(|_| Some(Ok(vec![])));
@@ -3114,9 +3295,12 @@ fn aud01_test_02b_3_promotion_first_vs_rollback_first_deterministic() {
         let worker_storage = Arc::clone(&storage);
         let worker = thread::spawn(move || {
             ref_checked.wait();
-            while worker_control.state() != DaemonState::Ready {
-                std::thread::yield_now();
-            }
+            wait_until_state(
+                &worker_control,
+                DaemonState::Ready,
+                Duration::from_secs(5),
+                "aud01_t02b3_o2b_wait_ready",
+            );
             worker_storage
                 .locks
                 .lock()
@@ -3159,8 +3343,8 @@ fn aud01_test_03_duplicate_drain_coalescing_and_deadline_preservation() {
         let (resume_tx, resume_rx) = mpsc::channel();
         transport.set_resume_ready_notify(resume_tx);
 
-        let drain_enter = Arc::new(Barrier::new(2));
-        let drain_proceed = Arc::new(Barrier::new(2));
+        let drain_enter = Arc::new(TimedBarrier::new(2, "aud01_t03_a_drain_enter"));
+        let drain_proceed = Arc::new(TimedBarrier::new(2, "aud01_t03_a_drain_proceed"));
         {
             let de = Arc::clone(&drain_enter);
             let dp = Arc::clone(&drain_proceed);
@@ -3195,8 +3379,18 @@ fn aud01_test_03_duplicate_drain_coalescing_and_deadline_preservation() {
             worker_clock.advance_secs(11);
             drain_proceed.wait();
 
-            resume_rx.recv().unwrap();
-            assert_eq!(worker_control.state(), DaemonState::Ready);
+            if let Err(err) = resume_rx.recv_timeout(Duration::from_secs(5)) {
+                panic!(
+                    "aud01_test_03 Part A timed out at stage 'await_resume_ready' waiting for state Ready (actual={:?}): {err:?}",
+                    worker_control.state()
+                );
+            }
+            wait_until_state(
+                &worker_control,
+                DaemonState::Ready,
+                Duration::from_secs(5),
+                "aud01_t03_a_wait_ready",
+            );
             worker_storage
                 .locks
                 .lock()
@@ -3245,8 +3439,8 @@ fn aud01_test_03_duplicate_drain_coalescing_and_deadline_preservation() {
         );
         sig.notify();
 
-        let drain_enter = Arc::new(Barrier::new(2));
-        let drain_proceed = Arc::new(Barrier::new(2));
+        let drain_enter = Arc::new(TimedBarrier::new(2, "aud01_t03_b_drain_enter"));
+        let drain_proceed = Arc::new(TimedBarrier::new(2, "aud01_t03_b_drain_proceed"));
         {
             let de = Arc::clone(&drain_enter);
             let dp = Arc::clone(&drain_proceed);
@@ -3265,8 +3459,18 @@ fn aud01_test_03_duplicate_drain_coalescing_and_deadline_preservation() {
             worker_clock.advance_secs(11);
             drain_proceed.wait();
 
-            resume_rx.recv().unwrap();
-            assert_eq!(worker_control.state(), DaemonState::Ready);
+            if let Err(err) = resume_rx.recv_timeout(Duration::from_secs(5)) {
+                panic!(
+                    "aud01_test_03 Part B timed out at stage 'await_resume_ready' waiting for state Ready (actual={:?}): {err:?}",
+                    worker_control.state()
+                );
+            }
+            wait_until_state(
+                &worker_control,
+                DaemonState::Ready,
+                Duration::from_secs(5),
+                "aud01_t03_b_wait_ready",
+            );
             worker_storage
                 .locks
                 .lock()
@@ -3319,4 +3523,426 @@ fn aud01_test_04_control_channel_closed_prevents_phantom_draining() {
         AppError::Conflict { ref kind, .. } if kind == "DAEMON_CONTROL_CHANNEL_CLOSED"
     ));
     assert_eq!(control.state(), DaemonState::Ready);
+}
+
+#[allow(clippy::type_complexity)]
+fn boot_reaud_session_with_os(
+    mode: DaemonMode,
+    storage: Arc<MockStorage>,
+    transport: Arc<RecordingTransport>,
+    clock: Arc<VirtualClock>,
+    tag: &str,
+) -> (OwnedDaemonSession, Arc<MockOsPort>) {
+    let os = Arc::new(MockOsPort {
+        outcome_busy: AtomicBool::new(false),
+        released_count: Arc::new(AtomicUsize::new(0)),
+        liveness: ProcessLiveness::Dead,
+    });
+    let api = Arc::new(MockPlatformApi::new(Arc::clone(&transport)));
+    let storage_for_reset = Arc::clone(&storage);
+    let sess = OwnedDaemonSession::boot(
+        DaemonConfig {
+            mode,
+            heartbeat_interval_secs: 60,
+            drain_poll_ms: 5,
+            ..DaemonConfig::default()
+        },
+        dummy_identity(tag),
+        302,
+        1_700_000_000_000,
+        Arc::clone(&os) as Arc<dyn OsSingletonPort>,
+        transport,
+        clock,
+        None,
+        Box::new(move |_| Ok((storage, api, Box::new(|_, _| {})))),
+    )
+    .expect("boot reaud test session");
+    storage_for_reset
+        .list_locks_calls
+        .store(0, Ordering::SeqCst);
+    (sess, os)
+}
+
+#[test]
+fn reaud01_malformed_lock_vs_fatal_fencing_integration() {
+    // 1. Runtime quiescence malformed non-singleton lock -> MALFORMED_EXECUTION_LOCK, stays Ready + diagnostic, then clean Drain stops cleanly.
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+        let (resume_tx, resume_rx) = mpsc::channel();
+        transport.set_resume_ready_notify(resume_tx);
+
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Auto,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            "reaud01_malformed_rt",
+        );
+        let control = sess.control_handle().unwrap();
+
+        storage.locks.lock().unwrap().insert(
+            "run:malformed_it".to_string(),
+            ExecutionLockInfo {
+                resource_key: "run:malformed_it".to_string(),
+                owner_id: "worker:corrupt".to_string(),
+                fencing_token: 1,
+                heartbeat_at: clock.now_utc().to_rfc3339_utc(),
+                expires_at: "not-rfc3339".to_string(),
+            },
+        );
+        clock.advance_secs(901);
+
+        let worker_control = control.clone();
+        let worker_storage = Arc::clone(&storage);
+        let worker = thread::spawn(move || {
+            resume_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("malformed lock idle rollback must resume Ready");
+            worker_control.set_active_workers(1);
+            wait_until_state(
+                &worker_control,
+                DaemonState::Ready,
+                Duration::from_secs(5),
+                "reaud01_malformed_wait_ready",
+            );
+            let diags = worker_control.runtime_diagnostics();
+            assert!(
+                !diags.is_empty(),
+                "expected MALFORMED_EXECUTION_LOCK diagnostic"
+            );
+            assert_eq!(diags[0].error_code, "MALFORMED_EXECUTION_LOCK");
+
+            worker_storage
+                .locks
+                .lock()
+                .unwrap()
+                .remove("run:malformed_it");
+            worker_control.set_active_workers(0);
+            assert_eq!(
+                worker_control
+                    .request_shutdown(ShutdownMode::Drain { timeout_secs: 10 })
+                    .unwrap(),
+                ShutdownOutcome::RequestAccepted
+            );
+        });
+
+        assert_eq!(sess.run_until_stopped(None), DaemonState::Stopped);
+        worker.join().unwrap();
+        assert_eq!(
+            sess.last_shutdown_outcome(),
+            Some(ShutdownOutcome::StoppedCleanly)
+        );
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Startup recovery malformed non-singleton lock -> BootFailure FailedClosed with MALFORMED_EXECUTION_LOCK.
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+        let os = Arc::new(MockOsPort {
+            outcome_busy: AtomicBool::new(false),
+            released_count: Arc::new(AtomicUsize::new(0)),
+            liveness: ProcessLiveness::Dead,
+        });
+        let api = Arc::new(MockPlatformApi::new(Arc::clone(&transport)));
+        storage.locks.lock().unwrap().insert(
+            "run:malformed_boot_it".to_string(),
+            ExecutionLockInfo {
+                resource_key: "run:malformed_boot_it".to_string(),
+                owner_id: "worker:corrupt".to_string(),
+                fencing_token: 1,
+                heartbeat_at: clock.now_utc().to_rfc3339_utc(),
+                expires_at: "bad-boot-ts".to_string(),
+            },
+        );
+        let fail = OwnedDaemonSession::boot(
+            DaemonConfig::default(),
+            dummy_identity("reaud01_malformed_boot"),
+            303,
+            1_700_000_000_000,
+            Arc::clone(&os) as Arc<dyn OsSingletonPort>,
+            transport,
+            clock,
+            None,
+            Box::new(move |_| Ok((storage, api, Box::new(|_, _| {})))),
+        )
+        .err()
+        .expect("startup recovery must reject malformed non-singleton lock");
+        assert_eq!(fail.state, DaemonState::FailedClosed);
+        assert!(matches!(
+            fail.error,
+            AppError::Conflict { ref kind, .. } if kind == "MALFORMED_EXECUTION_LOCK"
+        ));
+    }
+
+    // 3. Quiescence lock listing returning STALE_SINGLETON_FENCING / LOCK_OWNERSHIP_UNCERTAIN escalates FailedClosed + 0 DB releases.
+    for fatal_kind in ["STALE_SINGLETON_FENCING", "LOCK_OWNERSHIP_UNCERTAIN"] {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Explicit,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            fatal_kind,
+        );
+        let control = sess.control_handle().unwrap();
+
+        // Call #1 (RefuseIfBusy precheck): Quiescent; Call #2 (Drain/RefuseIfBusy loop): Fatal singleton fencing error.
+        storage.push_list_locks_hook(|_| Some(Ok(vec![])));
+        let fk = fatal_kind.to_string();
+        storage.push_list_locks_hook(move |_| {
+            Some(Err(AppError::Conflict {
+                kind: fk,
+                message: "simulated storage singleton fencing loss".to_string(),
+            }))
+        });
+
+        assert_eq!(
+            control
+                .request_shutdown(ShutdownMode::RefuseIfBusy)
+                .unwrap(),
+            ShutdownOutcome::RequestAccepted
+        );
+        assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+        assert!(!transport.events.lock().unwrap().contains(&"resume_ready"));
+        assert!(sess.cleanup_errors().iter().any(|e| e.contains(fatal_kind)));
+    }
+}
+
+#[test]
+fn reaud02_fatal_fencing_preempts_external_stop_signal_integration() {
+    let storage = Arc::new(MockStorage::new());
+    let transport = Arc::new(RecordingTransport::new());
+    let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+
+    let (mut sess, os) = boot_reaud_session_with_os(
+        DaemonMode::Explicit,
+        Arc::clone(&storage),
+        Arc::clone(&transport),
+        Arc::clone(&clock),
+        "reaud02_fatal_preempt",
+    );
+    let control = sess.control_handle().unwrap();
+    let os_sig = ExternalStopSignal::new();
+
+    // Queue BOTH external OS stop signal and fatal fencing event before starting the loop.
+    os_sig.notify();
+    control.signal_fatal_fencing("fencing_lost_preempt_it");
+
+    assert_eq!(
+        sess.run_until_stopped_with_signal(Some(&os_sig)),
+        DaemonState::FailedClosed
+    );
+    assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+    assert!(!transport.events.lock().unwrap().contains(&"begin_draining"));
+    assert!(sess
+        .cleanup_errors()
+        .iter()
+        .any(|e| e == "fencing_lost_preempt_it"));
+}
+
+#[test]
+fn aud22_01_refuse_if_busy_and_idle_shutdown_fatal_preemption_integration() {
+    // 1. RefuseIfBusy quiescence check runs concurrently while FatalStorageFencing arrives -> FailedClosed + 0 DB releases.
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Explicit,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            "aud22_01_refuse_mid",
+        );
+        let control = sess.control_handle().unwrap();
+
+        let enter_bar = Arc::new(TimedBarrier::new(2, "aud22_01_ref_enter"));
+        let sent_bar = Arc::new(TimedBarrier::new(2, "aud22_01_ref_sent"));
+        let enter_hook = Arc::clone(&enter_bar);
+        let sent_hook = Arc::clone(&sent_bar);
+
+        // Call #1 (request_shutdown RefuseIfBusy precheck): quiescent
+        storage.push_list_locks_hook(|_| Some(Ok(vec![])));
+        // Call #2 (process_control_event RefuseIfBusy): synchronize with concurrent fatal fencing signal.
+        storage.push_list_locks_hook(move |_| {
+            enter_hook.wait();
+            sent_hook.wait();
+            Some(Ok(vec![]))
+        });
+
+        let ctl_sig = control.clone();
+        let injector = thread::spawn(move || {
+            enter_bar.wait();
+            ctl_sig.signal_fatal_fencing("aud22_01_fencing_during_refuse_quiescence");
+            sent_bar.wait();
+        });
+
+        assert_eq!(
+            control
+                .request_shutdown(ShutdownMode::RefuseIfBusy)
+                .unwrap(),
+            ShutdownOutcome::RequestAccepted
+        );
+        assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+        injector.join().unwrap();
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+        assert_eq!(sess.last_shutdown_outcome(), None);
+        assert!(sess
+            .cleanup_errors()
+            .iter()
+            .any(|e| e == "aud22_01_fencing_during_refuse_quiescence"));
+    }
+
+    // 2. Auto idle shutdown quiescence check runs concurrently while FatalStorageFencing arrives -> FailedClosed + 0 DB releases.
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Auto,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            "aud22_01_idle_mid",
+        );
+        let control = sess.control_handle().unwrap();
+
+        let enter_bar = Arc::new(TimedBarrier::new(2, "aud22_01_idle_enter"));
+        let sent_bar = Arc::new(TimedBarrier::new(2, "aud22_01_idle_sent"));
+        let enter_hook = Arc::clone(&enter_bar);
+        let sent_hook = Arc::clone(&sent_bar);
+
+        storage.push_list_locks_hook(move |_| {
+            enter_hook.wait();
+            sent_hook.wait();
+            Some(Ok(vec![]))
+        });
+
+        clock.advance_secs(901);
+        let ctl_sig = control.clone();
+        let injector = thread::spawn(move || {
+            enter_bar.wait();
+            ctl_sig.signal_fatal_fencing("aud22_01_fencing_during_idle_quiescence");
+            sent_bar.wait();
+        });
+
+        assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+        injector.join().unwrap();
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+        assert_eq!(sess.last_shutdown_outcome(), None);
+        assert!(sess
+            .cleanup_errors()
+            .iter()
+            .any(|e| e == "aud22_01_fencing_during_idle_quiescence"));
+    }
+}
+
+#[test]
+fn reaud22_01_release_gate_during_and_post_release_linearization_integration() {
+    // 1. RefuseIfBusy enters release_singleton_lock_in_place(), concurrent signal_fatal_fencing()
+    //    hits Releasing gate -> honest 1 release + POST_RELEASE_FATAL_FENCING diagnostic + FailedClosed.
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Explicit,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            "reaud22_01_during_release",
+        );
+        let control = sess.control_handle().unwrap();
+
+        let entered_bar = Arc::new(TimedBarrier::new(2, "reaud22_01_it_rel_enter"));
+        let sent_bar = Arc::new(TimedBarrier::new(2, "reaud22_01_it_rel_sent"));
+        let entered_hook = Arc::clone(&entered_bar);
+        let sent_hook = Arc::clone(&sent_bar);
+        storage
+            .release_hooks
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || {
+                entered_hook.wait();
+                sent_hook.wait();
+            }));
+
+        let ctl_sig = control.clone();
+        let injector = thread::spawn(move || {
+            entered_bar.wait();
+            ctl_sig.signal_fatal_fencing("it_fencing_during_release");
+            sent_bar.wait();
+        });
+
+        assert_eq!(
+            control
+                .request_shutdown(ShutdownMode::RefuseIfBusy)
+                .unwrap(),
+            ShutdownOutcome::RequestAccepted
+        );
+        assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+        injector.join().unwrap();
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+        assert_eq!(sess.last_shutdown_outcome(), None);
+        assert!(sess.runtime_diagnostics().iter().any(|d| {
+            d.source == "signal_fatal_fencing.during_release"
+                && d.error_code == "POST_RELEASE_FATAL_FENCING"
+        }));
+    }
+
+    // 2. Clean VerifiedOwned shutdown reaches StoppedCleanly (1 release), then post-seal
+    //    signal_fatal_fencing() records post_release diagnostic without corrupting completed release.
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Explicit,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            "reaud22_01_post_release",
+        );
+        let control = sess.control_handle().unwrap();
+
+        assert_eq!(
+            control
+                .request_shutdown(ShutdownMode::RefuseIfBusy)
+                .unwrap(),
+            ShutdownOutcome::RequestAccepted
+        );
+        assert_eq!(sess.run_until_stopped(None), DaemonState::Stopped);
+        assert_eq!(
+            sess.last_shutdown_outcome(),
+            Some(ShutdownOutcome::StoppedCleanly)
+        );
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+
+        control.signal_fatal_fencing("it_fencing_post_release");
+        assert_eq!(sess.state(), DaemonState::Stopped);
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+        assert!(sess.runtime_diagnostics().iter().any(|d| {
+            d.source == "signal_fatal_fencing.post_release"
+                && d.error_code == "POST_RELEASE_FATAL_FENCING"
+        }));
+    }
 }
