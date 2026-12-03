@@ -1190,6 +1190,7 @@ name = "gantry-ipc"
 version = "0.1.0"
 dependencies = [
  "gantry-adapters",
+ "gantry-app",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
