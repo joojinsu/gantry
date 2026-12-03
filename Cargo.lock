@@ -1186,6 +1186,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gantry-ipc"
+version = "0.1.0"
+dependencies = [
+ "gantry-adapters",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gantry-loop"
 version = "0.1.0"
 dependencies = [
