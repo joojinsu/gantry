@@ -3,18 +3,19 @@
 - Status: ACCEPTED
 - Date: 2026-11-26
 - Approved Date: 2026-11-26 (per `docs/missions/MISSION-05/phase-a-approval.md`, §§2–3)
+- Amended Date: 2026-12-03 (Slice 1a/1b IPC contract governance alignment; baseline commit `f06adeb1fa98205196f77b30d48d8c3a9a616a58`)
 - Decision Owner: User
 - Related Missions: MISSION-05
 - Supersedes: None
 - Superseded By: None
 
-> **구현 경계 참고:** 본 ADR의 승인은 Phase A 아키텍처/의사결정 확정만을 의미하며, 실제 IPC/데몬 구현은 별도의 Phase B 명세 및 실행 승인 이후에 착수한다.
+> **구현 경계 참고:** 본 ADR의 승인은 Phase A 아키텍처/의사결정 확정 및 Phase B-2.2c Slice 1a/1b(`crates/gantry-ipc`)의 프로토콜·오류·수락 정책 계약 정렬을 의미한다. Slice 1a/1b는 재사용 가능한 계약과 정책 타입만 정의하며, Named Pipe 전송 I/O, 데몬 통합, Async Job API(`B-2.2d`), 클라이언트 컷오버(`B-2.3a/b`)는 후속 Slice에서 별도 승인을 거쳐 구현한다.
 
 ## Context
 
 [ADR-0007](ADR-0007-local-engine-process-and-singleton-ownership.md)에서 정의한 로컬 `gantry-daemon`(`apps/daemon`)과 CLI(`gantry-cli`)·Tauri Desktop(`gantry-desktop`) 클라이언트 사이의 통신은 낮은 지연시간(실시간 이벤트 푸시 포함)과 강력한 로컬 사용자 격리를 동시에 달성해야 한다. 초기 타깃 플랫폼은 Windows이며, 외부 네트워크 노출 없이 로컬 동일 사용자(Same-User) 및 동일 프로필(`profile_hash`) 범위 내에서만 IPC 통신이 허용되어야 한다.
 
-또한 Mission 00~04에서 확립된 `gantry-app::PlatformApi` 계약, `RequestContext { correlation_id, idempotency_key, actor, ... }`, 구조화된 `AppError`, `EventEnvelope(event_seq)`가 IPC 경계를 넘더라도 의미 손실 없이 1:1로 보존되어야 한다. 동시에 256-bit `session_token`과 Mission 06에서 도입될 OS Keychain 기반 API Key 등 비밀 물질이 IPC 요청·응답·이벤트·오류·진단·로그로 절대 유출되지 않도록 엄격한 비밀 경계(Secret Boundary)를 설정해야 한다.
+또한 Mission 00~04에서 확립된 `gantry-app::PlatformApi` 단기 연산 63개와 `RequestContext { correlation_id, idempotency_key, actor, ... }`, 구조화된 `AppError`의 범주·코드·종료 코드 의미(원형 `AppError` 직접 직렬화 금지, 닫힌 `IpcSafeErrorEnvelope` 투영 및 `IpcClientError` 경유), `EventEnvelope(event_seq)` 의미가 IPC 경계를 넘더라도 안전하게 보존되어야 하며, 장기 실행 8개 연산은 Unary v1.0을 블로킹하지 않도록 `B-2.2d` Async Execution Job API로 분리한다. 동시에 256-bit `session_token`과 Mission 06에서 도입될 OS Keychain 기반 API Key 등 비밀 물질이 IPC 요청·응답·이벤트·오류·진단·로그로 절대 유출되지 않도록 엄격한 비밀 경계(Secret Boundary)를 설정해야 한다.
 
 ## Decision Drivers
 
@@ -30,7 +31,7 @@
   - Windows 커널 수준 보안 설명자(SDDL DACL)로 **현재 사용자 SID만 허용(`Everyone`/`NETWORK` 거부)** 하고 `PIPE_REJECT_REMOTE_CLIENTS` 및 `FILE_FLAG_FIRST_PIPE_INSTANCE`를 강제해 파이프 탈취(Squatting)와 원격 접근을 OS 커널 레벨에서 차단한다.
   - 애플리케이션 `Handshake` 수락 **이전에** 연결된 파이프 클라이언트의 OS 신원(최소한 클라이언트 Windows 사용자 SID 검증 및 방어 심화 계층으로서 PID/프로세스 식별 검증)을 서버 측에서 추가 확인한다.
   - 포트 번호 충돌이나 Windows Defender 방화벽 팝업, `0.0.0.0` 바인딩 실수 위험이 전혀 없다.
-  - 4바이트 리틀 엔디언 길이 프리픽스(`u32`) + UTF-8 JSON 프레이밍은 기존 `serde`/`serde_json`만으로 구현 가능하며, `PlatformApi` DTO와 `AppError`를 재매핑 없이 그대로 직렬화한다.
+  - 4바이트 리틀 엔디언 길이 프리픽스(`u32`) + UTF-8 JSON 프레이밍은 기존 `serde`/`serde_json`만으로 구현 가능하다. `PlatformApi` 입출력 DTO는 JSON으로 직렬화하되 원형 `gantry_app::AppError`는 IPC Wire에 **절대 직접 직렬화하지 않으며**, 서버 측 오류는 닫힌 Wire 안전 스키마 `IpcSafeErrorEnvelope`로 투영하고 클라이언트 측 전송·dispatch 확실성은 `IpcClientError` / `IpcDispatchPhase`로 표현한다(Slice 1b는 프로토콜 계약 및 재사용 정책 타입만 정의하며 실제 Named Pipe 전송 I/O 및 완전한 클라이언트 구현 통합은 후속 Slice 범위다).
   - `IpcTransport` Trait 뒤에 Named Pipe를 은닉해 향후 POSIX(UDS `0600` + `SO_PEERCRED` 등) 이식성을 유지한다.
 - Disadvantages:
   - Windows Win32 Pipe API(`windows-sys` Feature 확장, Overlapped/다중 인스턴스 accept 루프, 클라이언트 토큰/PID 조회, SDDL 생성 로직)를 신중하게 작성해야 한다.
@@ -111,60 +112,94 @@
   - `HandshakeAck`: `{ status ("ok" | "rejected"), server_protocol_version, daemon_instance_id, server_pid, latest_event_seq, rejected_reason? }`
   - `IpcRequestEnvelope`:
     - `protocol_version: ProtocolVersion`
-    - `request_id: Uuid` (IPC 프레임 상관/매칭 ID)
-    - `client_id: String`
-    - `correlation_id: Uuid` (기존 `RequestContext.correlation_id` 전파)
+    - `request_id: String` (IPC 프레임 상관/매칭 ID)
+    - `correlation_id: String` (기존 `RequestContext.correlation_id` 전파)
     - `idempotency_key: Option<String>` (기존 `idempotency_keys` 테이블 계약 보존)
-    - `actor: ActorRef` (`CliUser` | `GuiUser` 등, 단 서버는 `SystemRecovery`/`Agent` 사칭 거부)
-    - `command: IpcOperation` (직렬화된 `PlatformApi` 메서드명 + 인자, 또는 데몬 제어/구독 연산)
+    - `actor: IpcActorContext` (`CliUser` | `GuiUser`, 단 서버는 `SystemRecovery`/`Agent` 사칭 거부)
+    - `operation: IpcOperation` (Unary v1.0 연산 66종)
     - `payload: serde_json::Value`
   - `IpcResponseEnvelope`:
-    - `request_id: Uuid`
-    - `correlation_id: Uuid`
+    - `request_id: String`
+    - `correlation_id: String`
     - `ok: bool`
     - `payload: Option<serde_json::Value>`
-    - `error: Option<AppError>` (기존 `gantry-app::AppError` 스키마 100% 보존 + IPC 계층 전용 오류 코드 포함)
-  - `IpcEventEnvelope` (Push Stream 전용):
+    - `error: Option<IpcSafeErrorEnvelope>`
+    - **정규 오류 계약 (Slice 1b `crates/gantry-ipc`)**:
+      - 원형 `gantry_app::AppError`는 IPC Wire에 **절대 직렬화하지 않는다**.
+      - 서버 측 오류는 `project_app_error_to_wire()`를 통해 닫힌 Wire 안전 스키마 **`IpcSafeErrorEnvelope`** 로 투영한다. 봉투에는 승인된 닫힌 `category`(`IpcErrorCategory` 13종) · `code`(`IpcErrorCode` 닫힌 `SCREAMING_SNAKE_CASE` + 6개 `Unspecified*` 폴백), 고정 정적 안전 `summary`(`<= 256`바이트), `retryable`, `outcome_unknown`, 그리고 승인된 타입 `details`만 포함된다.
+      - 허용된 `details`는 (1) `OpaqueEntityRef { entity: IpcSafeEntityKind, opaque_id: Option<String> }` — 7종 UUID 기반 엔티티(`Project`/`prj`, `HarnessSnapshot`/`hsn`, `ChangeRequest`/`chg`, `ApprovalRequest`/`apr`, `Mission`/`msn`, `Task`/`tsk`, `GraphRun`/`run`)는 엄격한 40바이트 엔티티 접두사 + 소문자 정규 UUIDv4 검증을 통과한 경우에만 ID를 노출하고, 5종 경로/사용자 정의 엔티티(`GraphDefinition`, `HarnessArtifact`, `HarnessFileOnDisk`, `Tool`, `ProviderProfile`) 및 `Unknown`은 항상 `opaque_id: None`으로 억제한다 — 또는 (2) `ValidationCodes` — 정적 `IpcValidationCode` allowlist(`UnspecifiedValidationCode` 폴백), 닫힌 `IpcDiagnosticSeverity`, `1..=1_000_000` 범위로 정규화된 `line`/`column`, 최대 32건 제한, `total_count`, `truncated`만 노출하며 `path`·`message`는 0바이트도 직렬화하지 않는다.
+      - 클라이언트 측 전송 및 dispatch 확실성은 **`IpcClientError` / `IpcDispatchPhase`** 로 표현하며, **`NotDispatched`**, **`DispatchedOutcomeUnknown`**, **`ResponseReceived`** 세 상태를 명확히 구분한다.
+      - 레거시 `AppError` 투영(`to_legacy_display_app_error`)은 화면 표시 및 CLI `exit_code` 호환 전용이며, **재시도(Retry) 결정의 근거로 절대 사용해서는 안 된다**.
+      - 누락되거나 보안상 억제된 `NotFound` opaque ID는 `opaque_id: None`을 유지해야 하며 **빈 문자열 ID(`""`)로 표현해서는 안 된다**(레거시 표시 투영도 `AppError::NotFound { id: "" }`를 fabric하지 않고 `AppError::Domain`으로 폴백한다).
+      - *(범위 경계)* Slice 1b 타입은 프로토콜 계약과 재사용 가능한 정책 타입만 정의하며, 아직 Named Pipe 전송 I/O나 완전한 클라이언트 구현을 제공하지 않는다.
+  - `IpcEventEnvelope` (`B-2.3b` `event_push_v1` 이연 범위):
     - `stream_id: Uuid`
     - `kind: Event | StreamControl` (`EventEnvelope { event_seq, project_id, event_type, payload, created_at }` 또는 `SnapshotResyncRequired { earliest_available_seq, latest_seq, reason }`)
 
-### 5. `PlatformApi` 매핑, 타임아웃, 연결 끊김 및 비밀 경계
-1. **`PlatformApi` 1:1 매핑**: 기존 `PlatformApi`의 모든 Project, Harness, Change, Approval, Graph, Tool, Provider, Mission, Task, Loop, EventPoll 메서드를 `IpcOperation`으로 1:1 매핑한다. 추가로 데몬 전용 제어 연산 5종(`EngineHealth`, `EngineStatus`, `EngineShutdown`, `SubscribeEvents`, `UnsubscribeEvents`)을 정의한다.
+### 5. `PlatformApi` 매핑, 연산 분류, Admission, 타임아웃, 연결 끊김 및 비밀 경계
+1. **`PlatformApi` 분할, 66개 Unary v1.0 분류 및 Heavy Admission**:
+   - 감사 기준선 `gantry-app::PlatformApi`는 총 **71개** 메서드를 가진다:
+     - **63개**는 Unary v1.0(`unary_v1`)에서 지원한다.
+     - **8개** `JOB_REQUIRED` 연산(`start_graph_run`, `resume_graph_run`, `recover_graph_run`, `start_mission`, `advance_mission`, `resume_mission`, `recover_mission`, `request_task_retry`)은 `B-2.2d` `async_jobs_v1` 구현 전까지 Unary v1.0에서 **`IpcAsyncJobApiRequired`** (`UnsupportedOperation`, `retryable = false`, `outcome_unknown = false`)로 Fail-Closed 거부한다.
+   - `subscribe_events`와 `unsubscribe_events`는 `B-2.3b` `event_push_v1`으로 이연되며, `poll_events`는 Unary v1.0(`ShortBoundedQuery`)에 포함된다.
+   - **66개 Unary v1.0(`IpcOperation`) 연산 분할 (`3 + 34 + 4 + 15 + 2 + 8 = 66`)**:
+     - Control-Plane (`3`): `engine_ping`, `engine_status`, `engine_shutdown`
+     - Short-Bounded Query (`34`)
+     - Short-Bounded persistent-idempotent mutation (`4`): `create_mission`, `create_task`, `pause_mission`, `cancel_mission`
+     - Short-Bounded non-persistent-idempotent mutation (`15`)
+     - Heavy-Bounded Query (`2`): `get_storage_status`, `list_graph_definitions`
+     - Heavy-Bounded Mutation (`8`): `scan_project_harness`, `validate_harness`, `validate_harness_change_request`, `set_change_plan`, `apply_approved_harness_change`, `create_rollback_change_request`, `recover_harness_change`, `validate_mission_plan`
+   - `engine_status`(Control-Plane)와 `get_storage_status`는 혼동해서는 안 된다. `get_storage_status`는 SQLite `PRAGMA quick_check` 수행으로 인해 **10개 Heavy-Bounded Unary 연산**(Query 2 + Mutation 8)에 속한다.
+   - `MAX_CONCURRENT_HEAVY_OPS = 2`는 Slice 1b의 인메모리 논블로킹 리미터(`IpcHeavyOpLimiter`, 포화 시 `IpcHeavyOpBusy` 반환)가 강제한다. 단, 이는 Slice 2 서버에 배선되기 전까지 **재사용 가능한 permit 프리미티브일 뿐 완전한 서버 admission 스케줄러가 아니다**.
+   - `CONTROL_PLANE_RESERVED_SLOTS = 4`는 Slice 1b에서 **정책 상수(policy constant)로만 정의**되어 있다. 실제 제어 플레인 예약 워커/연결 스케줄링은 **아직 구현되지 않았으며 Slice 2로 이연**된다.
+   - `apply_approved_harness_change`와 `recover_harness_change`는 현재 Unary v1.0 Heavy-Bounded로 유지한다. 향후 실제 환경에서 AV(백신) 경합으로 인한 지연이 정상 요청 타임아웃을 상시 초과하는 것이 관측되면, 별도 문서화된 결정을 통해 `B-2.2d` 승격을 재검토한다.
 2. **명령 실행과 소켓 수명 분리**:
    - 클라이언트가 `IpcRequestEnvelope`를 송신하고 서버가 `idempotency_key` 검사 및 작업 접수(또는 동기 작업 실행 시작)를 완료한 뒤 파이프가 끊어져도, **서버는 실행 중인 Command/Mission/GraphRun을 취소하지 않는다**.
-   - 응답 송신 시 파이프가 이미 닫혀 있으면 데몬은 응답을 폐기하되, 영속 상태(`idempotency_keys`, `event_stream`, `execution_locks`)는 그대로 유지한다. 클라이언트가 동일 `idempotency_key`로 재요청하면 저장된 동일 결과를 안전하게 돌려받는다.
+   - 응답 송신 시 파이프가 이미 닫혀 있으면 데몬은 응답을 폐기하되, 영속 상태(`idempotency_keys`, `event_stream`, `execution_locks`)는 그대로 유지한다. 클라이언트가 동일 `idempotency_key`로 재요청하면(지원 4개 mutation 및 Query 한정) 저장된 동일 결과를 안전하게 돌려받는다.
    - `CancelMission` / `CancelGraphRun` 같은 취소는 파이프 종료가 아니라 명시적 IPC Command로만 수행된다.
 3. **타임아웃 정책**:
-   - 일반 단건 Query/Command IPC 호출은 클라이언트 대기 타임아웃(기본 30s)을 적용하되, 장기 실행 작업(`StartMission`, `AdvanceMission`, `StartGraphRun`, `RecoverMission`)은 DB 상태 전이 및 워커 핸들 생성 직후 즉시 구조화 핸들 + `latest_event_seq`를 반환한다(동기 완료 대기 금지).
+   - Unary v1.0의 단기·Heavy-Bounded 66개 RPC 호출에는 클라이언트 대기 타임아웃(기본 30s)을 적용하며, 장기 실행 8개 작업(`start_graph_run`, `resume_graph_run`, `recover_graph_run`, `start_mission`, `advance_mission`, `resume_mission`, `recover_mission`, `request_task_retry`)은 Unary v1.0에서 동기 완료를 대기하지 않고 `B-2.2d` Async Execution Job API를 통해 DB 상태 전이 및 워커 핸들 생성 직후 즉시 구조화 핸들 + `latest_event_seq`를 반환하도록 분리한다.
 4. **비밀 정보(Secret) 경계 (Mission 06 대비 + `session_token` 보호)**:
    - API Key 및 자격증명은 Mission 06에서 `gantry-daemon` 내부의 `SecretStorePort`(OS Keychain/Credential Manager)로만 해석된다.
-   - `ProviderProfileRecord`, `IpcRequestEnvelope`, `IpcResponseEnvelope`, `IpcEventEnvelope`, `AppError`, 데몬/클라이언트 로그는 `secret_ref`(간접 참조 키)만 다루며 평문 API Key나 `session_token`을 직렬화·진단·로깅하는 경로를 구조적으로 허용하지 않는다.
+   - `ProviderProfileRecord`, `IpcRequestEnvelope`, `IpcResponseEnvelope`, `IpcSafeErrorEnvelope`, `IpcEventEnvelope`, 데몬/클라이언트 로그는 `secret_ref`(간접 참조 키)만 다루며 평문 API Key나 `session_token`을 직렬화·진단·로깅하는 경로를 구조적으로 허용하지 않는다.
 
 ## Positive Consequences
 
 - Windows Named Pipe 커널 DACL + `FILE_FLAG_FIRST_PIPE_INSTANCE` + Pre-Handshake OS SID/PID 검증 + 256-bit `session_token` 다층 방어로 타 사용자·원격·스쿼팅·비인가 로컬 접근을 모두 차단한다.
-- 기존 `gantry-app::PlatformApi` 및 `RequestContext` / `AppError` 계약이 그대로 보존되어 `apps/cli`와 `apps/desktop`의 비즈니스 호출 코드 변경 폭이 최소화된다.
-- gRPC/HTTP 의존성 없이 `serde_json` + `windows-sys`만으로 경량 양방향 Request-Response 및 Event Push 프레이밍을 구현할 수 있다.
+- 기존 `gantry-app::PlatformApi` 및 `RequestContext` 계약과 `AppError` 범주·종료 코드 의미 계약이 `IpcSafeErrorEnvelope` / `IpcClientError` 안전 투영 경계를 통해 보존되어 `apps/cli`와 `apps/desktop`의 비즈니스 호출 코드 변경 폭이 최소화된다.
+- gRPC/HTTP 의존성 없이 `serde_json` + `windows-sys`만으로 경량 Request-Response(`unary_v1`) 및 후속 Event Push 프레이밍 계약을 구현할 수 있다.
 
 ## Negative Consequences
 
-- Named Pipe와 Overlapped/비동기 I/O, SDDL 생성, OS 클라이언트 SID/PID 조회 코드는 Windows 전용 OS 의존 코드가 되며 `gantry-adapters::ipc::windows`에 엄격히 캡슐화해야 한다.
+- Named Pipe와 Overlapped/비동기 I/O, SDDL 생성, OS 클라이언트 SID/PID 조회 및 IPC 프로토콜·안전 오류·수락 계약은 Windows 전용 OS 의존 코드를 포함하여 신규 전용 crate **`crates/gantry-ipc`** 에 엄격히 캡슐화한다. 의존 방향은 **`gantry-ipc` → `gantry-app` 및 `gantry-adapters`** 단방향을 유지해야 하며, **`gantry-app`은 `gantry-ipc`에 역의존해서는 안 된다**.
 - 4 MiB 프레임 상한을 초과할 수 있는 초대형 Diff/아티팩트 조회가 향후 생길 경우 스트리밍 청크 또는 페이징 파라미터 추가가 필요하다.
 
 ## Risks and Mitigations
 
 - **Security & Failure Implications**:
-  - *Same-User Untrusted Process Flood*: 동시 연결 수 상한(`64`), 클라이언트별 인플라이트 요청 제한, 핸드셰이크 미완료 연결 2초 타임아웃 강제, `MAX_HANDSHAKE_FRAME_BYTES = 64 KiB` 제한으로 메모리 고갈을 차단한다.
-  - *Secret & Token Leakage in Errors/Logs/Diagnostics*: 데몬 IPC 서버 직렬화 경계 및 트레이싱 레이어에 패턴 기반 Redaction 필터를 배치하며, `Handshake` 로그 및 진단 보고서에 `session_token`을 절대 포함하지 않는다.
+  - *Same-User Untrusted Process Flood*: 동시 연결 수 상한(`64`), 제어 플레인 예약 슬롯(`CONTROL_PLANE_RESERVED_SLOTS = 4`, Slice 2에서 실제 스케줄링 적용), Heavy-Bounded 동시성 상한(`MAX_CONCURRENT_HEAVY_OPS = 2`), 핸드셰이크 미완료 연결 2초 타임아웃 강제, `MAX_HANDSHAKE_FRAME_BYTES = 64 KiB` 제한으로 메모리 고갈을 차단한다.
+  - *Secret & Token Leakage in Errors/Logs/Diagnostics*: 데몬 IPC 서버 직렬화 경계에 `IpcSafeErrorEnvelope` 닫힌 투영을 강제하고 트레이싱 레이어에 패턴 기반 Redaction 필터를 배치하며, `Handshake` 로그 및 진단 보고서에 `session_token`을 절대 포함하지 않는다.
+- **Slice 1b 미구현 경계 (Not Yet Implemented — Future Work)**:
+  1. Windows Named Pipe 서버/클라이언트 I/O 및 피어 impersonation/ACL 수명주기.
+  2. 데몬 전송 훅(transport hook) 및 `DaemonControlHandle` 통합.
+  3. 실제 바운드 서버 워커 풀 및 제어 플레인 예약 슬롯 4개(`CONTROL_PLANE_RESERVED_SLOTS = 4`) 강제 스케줄링.
+  4. Runtime 메타데이터/토큰 파일 게시, 파일 ACL, 토큰 로테이션 및 수명주기 관리.
+  5. `B-2.2d` Async Execution Job API (`async_jobs_v1`).
+  6. `B-2.3a` CLI 컷오버 및 `B-2.3b` Desktop/Event Push (`event_push_v1`) 컷오버.
+- **Slice 1b 독립 감사 수용 잔여 위험 (`PASS_WITH_NON_BLOCKING_RISKS`: 0 Blocker / 0 High / 0 Medium / 3 Low) 및 Slice 2 필수 선결 조건**:
+  - `AUD-S1B-01` *(Low — 수용됨, 미수정)*: `IpcClientError::to_legacy_display_app_error()`가 모든 `UnsupportedOperation` 코드에 대해 일반 async-job 메시지를 반환한다. 감사된 현재 Slice 1b 경계에서는 표시 전용이며 보안 민감 문제가 아니지만, 사용자 대면 CLI/Desktop 오류 통합이 이에 의존하기 전에 수정하거나 명시적으로 수용 결정을 내려야 한다.
+  - `AUD-S1B-02` *(Low — 수용됨, 미수정)*: `has_duplicate_validation_codes`는 미사용 함수이며 `protocol/mod.rs`·`lib.rs`에 재내보내기(re-export)되지 않았다. 공개 API의 일부로 취급하지 않으며 향후 정리 대상 dead utility 위험으로 관리한다.
+  - `AUD-S1B-03` *(Low — Slice 1b 수용, **Slice 2 필수 선결 조건**)*: `IpcResponseEnvelope` 생성자(`ok()`, `err()`)는 일관성을 보장하지만, 파생된 `Deserialize`는 모순된 필드 조합(`ok: true` + `error: Some`, 또는 `ok: false` + `error: None`)을 역직렬화할 수 있다(Slice 1b에서는 아직 차단되지 않음). **Slice 2는 전송 디코드 경계에서 이 불변식을 반드시 검증하고, 위반 시 애플리케이션 코드에 응답을 전달하기 전에 `IpcClientError::ProtocolViolation`으로 매핑해야 한다**.
+  - **파일시스템 스캔 상한 선결 조건 (**Slice 2 필수 선결 조건**)**: `crates/gantry-adapters/src/fs_adapter.rs`의 `walk_harness_dir`는 금지되거나 건너뛴(forbidden/skipped) 항목을 포함한 **모든 방문 엔트리**에 대해 `MAX_SCAN_ENTRIES_VISITED = 2_000` 상한을 강제해야 한다. 현재 skipped 엔트리 카운팅 누락 격차는 IPC 서버를 통해 비신뢰 프로젝트 스캔이 노출되기 전에 반드시 해소해야 한다.
 - **Compatibility & Migration Implications**:
   - CLI와 Desktop Tauri의 기존 `RequestContext` 생성 (`RequestContext::for_cli`, `RequestContext::for_gui`)에 `idempotency_key` 자동/명시 전달 및 `correlation_id` 보존만 유지하면 상위 도메인 서비스 시그니처는 변하지 않는다.
 - **Acceptance Criteria (별도 승인 후 Phase B 구현 시)**:
   1. 다른 Windows 사용자 컨텍스트(또는 저신뢰 토큰)에서 Named Pipe 접속 시도 시 커널 ACL 및 서버 Pre-Handshake OS SID 검증에서 거부됨을 검증한다.
   2. 이미 생성된 파이프에 두 번째 서버가 바인딩을 시도하면 `FILE_FLAG_FIRST_PIPE_INSTANCE`에 의해 즉시 Fail-Closed 차단됨을 검증한다.
   3. 잘못된 `session_token`, 구버전 `major` 프로토콜, `> 4 MiB` 프레임, 깨진 JSON 송신 시 서버 패닉 없이 연결이 거부/종료되고 로그·오류 메시지에 `session_token`이 노출되지 않음을 검증한다.
-  4. `start_mission` 요청 전달 직후 클라이언트 파이프를 강제 종료해도 서버 측 `idempotency_keys`와 Mission/GraphRun 실행이 손실 없이 완결됨을 검증한다.
+  4. `start_mission` 등 장기 실행 요청의 `B-2.2d` Async Job 제출 직후 클라이언트 파이프를 강제 종료해도 서버 측 `idempotency_keys`와 Mission/GraphRun 실행이 손실 없이 완결됨을 검증한다.
 - **Explicit Deferred Items**:
-  - Unix Domain Socket 구현 (`gantry-adapters::ipc::unix`), OS Keychain 연동(Mission 06), 대용량 페이로드 청킹(필요 시 추후 확장).
+  - `crates/gantry-ipc` 내 POSIX/Unix Domain Socket 구현(현재 non-Windows fail-closed stub), OS Keychain 연동(Mission 06), 대용량 페이로드 청킹(필요 시 추후 확장).
 
 ## Future Considerations
 
@@ -178,3 +213,4 @@
 - `docs/architecture/governance-security-recovery.md` §§7.2, 8
 - `docs/decisions/ADR-0002-dual-interface-shared-core.md`
 - `crates/gantry-app/src/commands.rs`, `crates/gantry-app/src/error.rs`, `crates/gantry-app/src/service.rs`
+- `crates/gantry-ipc/src/protocol/safe_error.rs`, `crates/gantry-ipc/src/protocol/operations.rs`, `crates/gantry-ipc/src/client_error.rs`, `crates/gantry-ipc/src/admission.rs` (Slice 1b commit `f06adeb1fa98205196f77b30d48d8c3a9a616a58`)
