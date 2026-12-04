@@ -43,6 +43,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_Console",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
 ] }
 
 gantry-domain = { path = "crates/gantry-domain" }
@@ -52,3 +53,4 @@ gantry-loop = { path = "crates/gantry-loop" }
 gantry-app = { path = "crates/gantry-app" }
 gantry-storage = { path = "crates/gantry-storage" }
 gantry-adapters = { path = "crates/gantry-adapters" }
+gantry-ipc = { path = "crates/gantry-ipc" }

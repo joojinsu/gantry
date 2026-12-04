@@ -158,6 +158,26 @@ mod win32_impl {
         }
     }
 
+    /// Minimal `!Send`, `!Sync`, `!Clone`, `!Copy` wrapper around the current-user-only
+    /// Windows security descriptor for reuse by `gantry-ipc` Named Pipe & discovery file ACLs.
+    pub struct CurrentUserSecurityDescriptor {
+        inner: UserOnlySecurityDescriptor,
+        _not_send_sync: PhantomData<*mut ()>,
+    }
+
+    impl CurrentUserSecurityDescriptor {
+        pub fn for_current_user() -> AppResult<Self> {
+            Ok(Self {
+                inner: UserOnlySecurityDescriptor::for_current_user()?,
+                _not_send_sync: PhantomData,
+            })
+        }
+
+        pub fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
+            self.inner.as_security_attributes()
+        }
+    }
+
     struct HandleBox(HANDLE);
 
     impl Drop for HandleBox {
@@ -226,7 +246,7 @@ mod win32_impl {
         Ok(info)
     }
 
-    fn verify_runtime_directory(runtime_dir: &Path) -> AppResult<()> {
+    pub fn verify_runtime_directory(runtime_dir: &Path) -> AppResult<()> {
         reject_reparse_along_existing_prefixes(runtime_dir)?;
         if !runtime_dir.exists() {
             fs::create_dir_all(runtime_dir).map_err(|err| AppError::Filesystem {
@@ -657,6 +677,9 @@ mod win32_impl {
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+pub use win32_impl::{verify_runtime_directory, CurrentUserSecurityDescriptor};
 
 #[cfg(target_os = "windows")]
 pub fn current_process_started_at_unix_ms() -> AppResult<i64> {

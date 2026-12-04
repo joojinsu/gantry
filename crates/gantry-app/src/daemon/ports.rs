@@ -95,6 +95,23 @@ pub struct DaemonBootContext {
     pub started_at: UtcTimestamp,
 }
 
+/// Safe, secret-free runtime status summary exposed over `DaemonControlHandle`
+/// for `engine_status` responses (explicitly excludes `fencing_token`,
+/// `ownership_gate`, `DbReleaseGatePhase`, raw diagnostic strings, paths, and secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonStatusSnapshot {
+    pub mode: crate::daemon::DaemonMode,
+    pub state: crate::daemon::DaemonState,
+    pub shutdown_phase: crate::daemon::ShutdownPhase,
+    pub instance_id: String,
+    pub profile_hash: String,
+    pub pid: u32,
+    pub connected_clients: usize,
+    pub in_flight_work: usize,
+    pub active_workers: usize,
+    pub runtime_diagnostic_count: usize,
+}
+
 /// Control handle exposed by the daemon runtime to the transport serving layer (Phase B-2).
 pub trait DaemonControlHandle: Send + Sync {
     fn state(&self) -> crate::daemon::DaemonState;
@@ -117,6 +134,18 @@ pub trait DaemonControlHandle: Send + Sync {
         &self,
         mode: crate::daemon::ShutdownMode,
     ) -> AppResult<crate::daemon::ShutdownOutcome>;
+
+    /// Returns a bounded, secret-free daemon status snapshot for IPC `engine_status`.
+    fn status_snapshot(&self) -> DaemonStatusSnapshot;
+
+    /// Inspects a `PlatformApi` error and escalates fatal singleton fencing errors without
+    /// leaking secrets or accessing `ownership_gate` directly from outside `gantry-app`.
+    fn notify_if_fatal_fencing(&self, err: &crate::error::AppError);
+
+    /// Escalates an incomplete/unconfirmed transport teardown (`TeardownReport::Incomplete`)
+    /// so `OwnedDaemonSession::cleanup_canonical()` skips heartbeat join, seals/skips DB
+    /// singleton release, retains OS Mutex/`LockFileEx` handles, and forces `FailedClosed`.
+    fn signal_transport_teardown_incomplete(&self, error_code: &str, summary: &str);
 }
 
 /// Two-stage transport boundary reconciling early pipe reservation (`bind_endpoint`) with

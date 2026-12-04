@@ -12,10 +12,12 @@ use std::path::PathBuf;
 use gantry_app::{AppError, AppResult};
 
 pub use daemon_identity::{compute_profile_identity_with_sid, ProfileIdentity};
-pub use fs_adapter::LocalFilesystemAdapter;
+pub use fs_adapter::{LocalFilesystemAdapter, MAX_SCAN_ENTRIES_VISITED};
 pub use mock_provider::MockAgentProvider;
 pub use mock_tools::BuiltinToolExecutor;
 pub use os_singleton::{current_process_started_at_unix_ms, WindowsOsSingletonAdapter};
+#[cfg(target_os = "windows")]
+pub use os_singleton::{verify_runtime_directory, CurrentUserSecurityDescriptor};
 
 /// Environment variable allowing explicit override of the local SQLite runtime DB path.
 pub const GANTRY_DB_PATH_ENV: &str = "GANTRY_DB_PATH";

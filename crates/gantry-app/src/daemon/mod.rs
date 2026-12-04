@@ -18,8 +18,8 @@ use crate::ports::{ExecutionLockInfo, StoragePort, SINGLETON_LOCK_KEY};
 use crate::service::PlatformApi;
 
 pub use ports::{
-    ClockPort, DaemonBootContext, DaemonControlHandle, DaemonTransportHook, NoopTransportHook,
-    OsSingletonGuard, OsSingletonPort, ProcessLiveness, ProfileIdentityRef,
+    ClockPort, DaemonBootContext, DaemonControlHandle, DaemonStatusSnapshot, DaemonTransportHook,
+    NoopTransportHook, OsSingletonGuard, OsSingletonPort, ProcessLiveness, ProfileIdentityRef,
     SingletonAcquireOutcome, SystemClock,
 };
 pub use recovery::{StartupRecoveryCoordinator, StartupRecoveryReport};
@@ -402,6 +402,8 @@ impl OwnershipGateState {
 struct SharedControlState {
     instance_id: String,
     profile_hash: String,
+    mode: DaemonMode,
+    pid: u32,
     fencing_token: i64,
     owner_id: String,
     admission: Mutex<AdmissionState>,
@@ -409,6 +411,7 @@ struct SharedControlState {
     connected_clients: AtomicUsize,
     last_activity_utc: Mutex<UtcTimestamp>,
     early_shutdown_requested: AtomicBool,
+    incomplete_teardown_signaled: AtomicBool,
     runtime_diagnostics: Mutex<VecDeque<RuntimeDiagnostic>>,
     storage: Arc<dyn StoragePort>,
     api: Arc<dyn PlatformApi>,
@@ -1117,6 +1120,51 @@ impl DaemonControlHandle for DaemonControlRef {
             }
         }
     }
+
+    fn status_snapshot(&self) -> DaemonStatusSnapshot {
+        let diag_count = self
+            .inner
+            .runtime_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        let adm = self.lock_admission();
+        DaemonStatusSnapshot {
+            mode: self.inner.mode,
+            state: adm.daemon_state,
+            shutdown_phase: adm.shutdown_phase,
+            instance_id: self.inner.instance_id.clone(),
+            profile_hash: self.inner.profile_hash.clone(),
+            pid: self.inner.pid,
+            connected_clients: self.inner.connected_clients.load(Ordering::SeqCst),
+            in_flight_work: adm.in_flight_work,
+            active_workers: adm.active_workers,
+            runtime_diagnostic_count: diag_count,
+        }
+    }
+
+    fn notify_if_fatal_fencing(&self, err: &AppError) {
+        if is_fatal_singleton_fencing_error(err) {
+            let safe = project_safe_error(err);
+            self.signal_fatal_fencing(format!(
+                "fatal singleton fencing error during RPC: {}",
+                safe.error_code
+            ));
+        }
+    }
+
+    fn signal_transport_teardown_incomplete(&self, error_code: &str, summary: &str) {
+        self.inner
+            .incomplete_teardown_signaled
+            .store(true, Ordering::SeqCst);
+        let safe_code = sanitize_safe_error_code(error_code);
+        let conflict = AppError::Conflict {
+            kind: safe_code.clone(),
+            message: summary.to_string(),
+        };
+        self.record_runtime_diagnostic("transport", &conflict, false);
+        self.signal_fatal_fencing(format!("{safe_code}: {summary}"));
+    }
 }
 
 /// Callback invoked after OS Singleton + `bind_endpoint()` succeed, returning initialized
@@ -1163,6 +1211,7 @@ pub struct OwnedDaemonSession {
     recovery_report: Option<StartupRecoveryReport>,
     cleanup_errors: Vec<String>,
     cleanup_executed: bool,
+    os_guard_retained_incomplete: bool,
     post_release_fatal_observed: bool,
     last_shutdown_outcome: Option<ShutdownOutcome>,
     _not_send_sync: PhantomData<*mut ()>,
@@ -1238,6 +1287,7 @@ impl OwnedDaemonSession {
             recovery_report: None,
             cleanup_errors: Vec::new(),
             cleanup_executed: false,
+            os_guard_retained_incomplete: false,
             post_release_fatal_observed: false,
             last_shutdown_outcome: None,
             _not_send_sync: PhantomData,
@@ -1350,6 +1400,8 @@ impl OwnedDaemonSession {
             inner: Arc::new(SharedControlState {
                 instance_id: instance_id.clone(),
                 profile_hash: identity.profile_hash.clone(),
+                mode: config.mode,
+                pid,
                 fencing_token: lease.fencing_token,
                 owner_id: lease.owner_id.clone(),
                 admission: Mutex::new(AdmissionState {
@@ -1365,6 +1417,7 @@ impl OwnedDaemonSession {
                 connected_clients: AtomicUsize::new(0),
                 last_activity_utc: Mutex::new(clock.now_utc()),
                 early_shutdown_requested: AtomicBool::new(false),
+                incomplete_teardown_signaled: AtomicBool::new(false),
                 runtime_diagnostics: Mutex::new(VecDeque::new()),
                 storage: Arc::clone(&storage),
                 api: Arc::clone(&api),
@@ -1528,6 +1581,9 @@ impl OwnedDaemonSession {
             session.apply_pre_ready_boot_error(&err);
             let _ = control.set_state(DaemonState::FailedClosed);
             session.cleanup_canonical(DaemonState::FailedClosed);
+            if session.is_os_guard_retained_incomplete() {
+                session.leak_retained_terminal_handles_for_process_exit();
+            }
             return Err(BootFailure {
                 state: DaemonState::FailedClosed,
                 error: err,
@@ -1540,6 +1596,9 @@ impl OwnedDaemonSession {
             session.apply_pre_ready_boot_error(&err);
             let _ = control.set_state(DaemonState::FailedClosed);
             session.cleanup_canonical(DaemonState::FailedClosed);
+            if session.is_os_guard_retained_incomplete() {
+                session.leak_retained_terminal_handles_for_process_exit();
+            }
             return Err(BootFailure {
                 state: DaemonState::FailedClosed,
                 error: err,
@@ -1593,6 +1652,21 @@ impl OwnedDaemonSession {
 
     pub fn control_handle(&self) -> Option<DaemonControlRef> {
         self.control.clone()
+    }
+
+    pub fn is_os_guard_retained_incomplete(&self) -> bool {
+        self.os_guard_retained_incomplete
+    }
+
+    /// Leaks any retained terminal OS singleton guard and unjoined heartbeat handle into process
+    /// lifetime strictly prior to `TerminateProcess(GetCurrentProcess(), 1)` on incomplete teardown.
+    pub fn leak_retained_terminal_handles_for_process_exit(&mut self) {
+        if let Some(guard) = self.os_guard.take() {
+            std::mem::forget(guard);
+        }
+        if let Some(hb) = self.heartbeat.take() {
+            std::mem::forget(hb);
+        }
     }
 
     pub fn cleanup_errors(&self) -> &[String] {
@@ -2448,6 +2522,25 @@ impl OwnedDaemonSession {
 
         // 1. Transport cleanup (idempotent)
         self.transport.stop_and_cleanup();
+
+        let incomplete_teardown = self
+            .control
+            .as_ref()
+            .is_some_and(|c| c.inner.incomplete_teardown_signaled.load(Ordering::SeqCst));
+
+        if incomplete_teardown {
+            // Incomplete teardown contract:
+            // - Skip HeartbeatHandle::stop_and_join() (detached worker may hold SQLite busy locks)
+            // - Seal DbReleaseGatePhase and skip DB singleton release
+            // - Retain OS Mutex + LockFileEx handles without calling os_guard.release()
+            // - Force DaemonState::FailedClosed
+            let _ = self.observe_fatal_events_during_cleanup(DaemonState::FailedClosed);
+            self.record_fatal_cleanup_reason("TRANSPORT_TEARDOWN_INCOMPLETE".to_string());
+            if self.os_guard.is_some() {
+                self.os_guard_retained_incomplete = true;
+            }
+            return;
+        }
 
         // 2. Heartbeat thread stop & join
         if let Some(mut hb) = self.heartbeat.take() {
@@ -3982,6 +4075,8 @@ mod tests {
             inner: Arc::new(SharedControlState {
                 instance_id: "ins_unit".to_string(),
                 profile_hash: identity.profile_hash.clone(),
+                mode,
+                pid: 1,
                 fencing_token: 1,
                 owner_id: "daemon:ins_unit:pid:1:ts:1".to_string(),
                 admission: Mutex::new(AdmissionState {
@@ -3997,6 +4092,7 @@ mod tests {
                 connected_clients: AtomicUsize::new(0),
                 last_activity_utc: Mutex::new(clock.now_utc()),
                 early_shutdown_requested: AtomicBool::new(false),
+                incomplete_teardown_signaled: AtomicBool::new(false),
                 runtime_diagnostics: Mutex::new(VecDeque::new()),
                 storage: Arc::clone(&storage) as Arc<dyn StoragePort>,
                 api,
@@ -4029,6 +4125,7 @@ mod tests {
             recovery_report: None,
             cleanup_errors: Vec::new(),
             cleanup_executed: false,
+            os_guard_retained_incomplete: false,
             post_release_fatal_observed: false,
             last_shutdown_outcome: None,
             _not_send_sync: PhantomData,

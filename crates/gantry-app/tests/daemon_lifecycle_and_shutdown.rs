@@ -3946,3 +3946,156 @@ fn reaud22_01_release_gate_during_and_post_release_linearization_integration() {
         }));
     }
 }
+
+struct IncompleteOnStopTransport {
+    control: Mutex<Option<Arc<dyn DaemonControlHandle>>>,
+}
+
+impl IncompleteOnStopTransport {
+    fn new() -> Self {
+        Self {
+            control: Mutex::new(None),
+        }
+    }
+}
+
+impl DaemonTransportHook for IncompleteOnStopTransport {
+    fn bind_endpoint(&self, _ctx: &DaemonBootContext) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn start_serving(&self, control: Arc<dyn DaemonControlHandle>) -> AppResult<()> {
+        *self.control.lock().unwrap() = Some(control);
+        Ok(())
+    }
+
+    fn begin_draining(&self) {}
+
+    fn resume_ready(&self) {}
+
+    fn stop_and_cleanup(&self) {
+        if let Some(ctrl) = self.control.lock().unwrap().as_ref() {
+            ctrl.signal_transport_teardown_incomplete(
+                "PENDING_IO_COMPLETION_UNCONFIRMED",
+                "simulated unconfirmed pending IRP at teardown budget",
+            );
+        }
+    }
+}
+
+#[test]
+fn slice2_daemon_control_handle_snapshot_fencing_and_incomplete_os_guard_retention() {
+    // 1. status_snapshot + notify_if_fatal_fencing behavior
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Explicit,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            "slice2_snapshot_and_fencing",
+        );
+        let control = sess.control_handle().unwrap();
+        let snap = control.status_snapshot();
+        assert_eq!(snap.mode, DaemonMode::Explicit);
+        assert_eq!(snap.state, DaemonState::Ready);
+        assert_eq!(snap.shutdown_phase, ShutdownPhase::Active);
+        assert_eq!(snap.profile_hash, sess.identity().profile_hash);
+        assert_eq!(snap.pid, 302);
+        assert_eq!(snap.in_flight_work, 0);
+
+        // Non-fencing error does not escalate.
+        control.notify_if_fatal_fencing(&AppError::Domain {
+            message: "benign error".to_string(),
+        });
+        assert_eq!(control.state(), DaemonState::Ready);
+
+        // Fatal singleton fencing escalates to FailedClosed without releasing DB singleton.
+        control.notify_if_fatal_fencing(&AppError::Conflict {
+            kind: "STALE_SINGLETON_FENCING".to_string(),
+            message: "secret path C:\\secret\\db".to_string(),
+        });
+        assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+        // Normal fatal fencing (without incomplete transport teardown) still releases OS guard cleanly.
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+        assert!(!sess.is_os_guard_retained_incomplete());
+    }
+
+    // 2. Incomplete transport teardown retains os_guard, skips DB release + heartbeat join, and
+    //    leak_retained_terminal_handles_for_process_exit() preserves released_count == 0 on drop.
+    {
+        let storage = Arc::new(MockStorage::new());
+        // Hold a release hook so any accidental Heartbeat join / DB release would be caught.
+        let transport = Arc::new(IncompleteOnStopTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+        let os = Arc::new(MockOsPort {
+            outcome_busy: AtomicBool::new(false),
+            released_count: Arc::new(AtomicUsize::new(0)),
+            liveness: ProcessLiveness::Dead,
+        });
+        let api = Arc::new(MockPlatformApi::new(Arc::new(RecordingTransport::new())));
+        let storage_for_boot = Arc::clone(&storage);
+        let mut sess = OwnedDaemonSession::boot(
+            DaemonConfig {
+                mode: DaemonMode::Explicit,
+                heartbeat_interval_secs: 60,
+                drain_poll_ms: 5,
+                ..DaemonConfig::default()
+            },
+            dummy_identity("slice2_incomplete_retain"),
+            303,
+            1_700_000_000_000,
+            Arc::clone(&os) as Arc<dyn OsSingletonPort>,
+            transport,
+            clock,
+            None,
+            Box::new(move |_| Ok((storage_for_boot, api, Box::new(|_, _| {})))),
+        )
+        .expect("boot incomplete test session");
+
+        let control = sess.control_handle().unwrap();
+        assert_eq!(
+            control
+                .request_shutdown(ShutdownMode::RefuseIfBusy)
+                .unwrap(),
+            ShutdownOutcome::RequestAccepted
+        );
+        assert_eq!(sess.run_until_stopped(None), DaemonState::FailedClosed);
+        assert!(sess.is_os_guard_retained_incomplete());
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 0);
+
+        sess.leak_retained_terminal_handles_for_process_exit();
+        drop(sess);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 0);
+    }
+
+    // 3. Clean path still performs full Heartbeat join + DB release + os_guard.release() -> Stopped.
+    {
+        let storage = Arc::new(MockStorage::new());
+        let transport = Arc::new(RecordingTransport::new());
+        let clock = Arc::new(VirtualClock::new(UtcTimestamp::now()));
+        let (mut sess, os) = boot_reaud_session_with_os(
+            DaemonMode::Explicit,
+            Arc::clone(&storage),
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            "slice2_clean_release",
+        );
+        let control = sess.control_handle().unwrap();
+        assert_eq!(
+            control
+                .request_shutdown(ShutdownMode::RefuseIfBusy)
+                .unwrap(),
+            ShutdownOutcome::RequestAccepted
+        );
+        assert_eq!(sess.run_until_stopped(None), DaemonState::Stopped);
+        assert!(!sess.is_os_guard_retained_incomplete());
+        assert_eq!(storage.release_singleton_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(os.released_count.load(Ordering::SeqCst), 1);
+    }
+}

@@ -17,6 +17,9 @@ use gantry_harness::{
 
 const MAX_WINDOWS_SHARING_RETRIES: usize = 5;
 const INITIAL_BACKOFF_MS: u64 = 15;
+/// Hard ceiling on total directory entries visited during a single harness scan
+/// (counted eagerly before filtering skipped/forbidden paths or recursing).
+pub const MAX_SCAN_ENTRIES_VISITED: usize = 2_000;
 
 /// Safe local filesystem adapter implementing `HarnessFsPort` with Windows-aware
 /// canonicalization, reparse/symlink containment, bounded scanning, same-volume staging,
@@ -209,6 +212,7 @@ impl LocalFilesystemAdapter {
         root: &Path,
         dir: &Path,
         depth: usize,
+        visited_entries: &mut usize,
         out: &mut Vec<HarnessSourceFile>,
     ) -> AppResult<()> {
         if depth > MAX_SCAN_DEPTH {
@@ -218,16 +222,27 @@ impl LocalFilesystemAdapter {
             });
         }
 
-        let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
-            .map_err(|err| AppError::Filesystem {
-                operation: "read_dir".to_string(),
-                message: err.to_string(),
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| AppError::Filesystem {
+        let dir_iter = fs::read_dir(dir).map_err(|err| AppError::Filesystem {
+            operation: "read_dir".to_string(),
+            message: err.to_string(),
+        })?;
+        let mut entries: Vec<fs::DirEntry> = Vec::new();
+        for item in dir_iter {
+            *visited_entries = visited_entries.saturating_add(1);
+            if *visited_entries > MAX_SCAN_ENTRIES_VISITED {
+                return Err(AppError::PolicyViolation {
+                    rule: "SCAN_ENTRY_LIMIT".to_string(),
+                    message: format!(
+                        "Harness scan exceeded maximum visited entries ({MAX_SCAN_ENTRIES_VISITED})"
+                    ),
+                });
+            }
+            let entry = item.map_err(|err| AppError::Filesystem {
                 operation: "read_dir_entry".to_string(),
                 message: err.to_string(),
             })?;
+            entries.push(entry);
+        }
         entries.sort_by_key(|e| e.file_name());
 
         for entry in entries {
@@ -260,7 +275,7 @@ impl LocalFilesystemAdapter {
             }
 
             if meta.is_dir() {
-                Self::walk_harness_dir(root, &path, depth + 1, out)?;
+                Self::walk_harness_dir(root, &path, depth + 1, visited_entries, out)?;
             } else if meta.is_file() {
                 if out.len() >= MAX_SCAN_ARTIFACTS {
                     return Err(AppError::PolicyViolation {
@@ -398,7 +413,8 @@ impl HarnessFsPort for LocalFilesystemAdapter {
         }
 
         let mut files = Vec::new();
-        Self::walk_harness_dir(root, &harness_dir, 0, &mut files)?;
+        let mut visited_entries = 0usize;
+        Self::walk_harness_dir(root, &harness_dir, 0, &mut visited_entries, &mut files)?;
         files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Ok(files)
     }
@@ -856,5 +872,162 @@ mod tests {
             .expect("scan");
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].relative_path, ".gantry/harness.toml");
+    }
+
+    #[test]
+    fn walk_harness_dir_succeeds_at_exact_2000_visited_entries() {
+        let adapter = LocalFilesystemAdapter::new();
+        let dir = TempDir::new().expect("temp dir");
+        // Create 4 subdirectories (counted as 4 entries) + 1_996 `.env` skipped files => 2_000 visited, 0 collected.
+        // Mix in 100 valid artifacts (still well below MAX_SCAN_ARTIFACTS = 500) + 1_896 skipped = 2_000 exact.
+        let harness = dir.path().join(".gantry");
+        fs::create_dir_all(&harness).expect("mkdir");
+        for d in 0..4 {
+            let sub = harness.join(format!("sub_{d}"));
+            fs::create_dir_all(&sub).expect("sub mkdir");
+            for f in 0..499 {
+                if d == 0 && f < 100 {
+                    fs::write(sub.join(format!("a_{f:04}.md")), b"ok").expect("write");
+                } else {
+                    fs::write(sub.join(format!("s_{f:04}.key")), b"skip").expect("write");
+                }
+            }
+        }
+        let scanned = adapter
+            .scan_harness_files(dir.path().to_str().expect("utf8"))
+            .expect("exact 2000 visited entries must succeed");
+        assert_eq!(scanned.len(), 100);
+    }
+
+    #[test]
+    fn walk_harness_dir_fails_closed_on_2001st_visited_entry() {
+        let adapter = LocalFilesystemAdapter::new();
+        let dir = TempDir::new().expect("temp dir");
+        let harness = dir.path().join(".gantry");
+        fs::create_dir_all(&harness).expect("mkdir");
+        for i in 0..=super::MAX_SCAN_ENTRIES_VISITED {
+            fs::write(harness.join(format!("f_{i:04}.md")), b"x").expect("write");
+        }
+        let err = adapter
+            .scan_harness_files(dir.path().to_str().expect("utf8"))
+            .expect_err("2001st entry must fail closed");
+        assert!(matches!(
+            err,
+            gantry_app::AppError::PolicyViolation { ref rule, .. } if rule == "SCAN_ENTRY_LIMIT"
+        ));
+    }
+
+    #[test]
+    fn walk_harness_dir_counts_forbidden_skipped_entries_toward_2001_cap() {
+        let adapter = LocalFilesystemAdapter::new();
+        let dir = TempDir::new().expect("temp dir");
+        let harness = dir.path().join(".gantry");
+        fs::create_dir_all(&harness).expect("mkdir");
+        for i in 0..=super::MAX_SCAN_ENTRIES_VISITED {
+            let ext = if i % 2 == 0 { "pem" } else { "key" };
+            fs::write(harness.join(format!("secret_{i:04}.{ext}")), b"skip").expect("write");
+        }
+        let err = adapter
+            .scan_harness_files(dir.path().to_str().expect("utf8"))
+            .expect_err("2001 skipped forbidden entries must fail with SCAN_ENTRY_LIMIT");
+        assert!(matches!(
+            err,
+            gantry_app::AppError::PolicyViolation { ref rule, .. } if rule == "SCAN_ENTRY_LIMIT"
+        ));
+    }
+
+    #[test]
+    fn walk_harness_dir_counts_nested_directories_across_depths_0_to_8() {
+        let adapter = LocalFilesystemAdapter::new();
+        let dir = TempDir::new().expect("temp dir");
+        let mut cursor = dir.path().join(".gantry");
+        fs::create_dir_all(&cursor).expect("mkdir");
+        // Depth 0..=8 => 8 nested subdirectories + 1_993 forbidden files across levels = 2_001 entries.
+        let mut dirs = vec![cursor.clone()];
+        for lvl in 1..=8 {
+            cursor = cursor.join(format!("lvl_{lvl}"));
+            fs::create_dir_all(&cursor).expect("mkdir lvl");
+            dirs.push(cursor.clone());
+        }
+        let needed_files = super::MAX_SCAN_ENTRIES_VISITED + 1 - 8;
+        for i in 0..needed_files {
+            let target_dir = &dirs[i % dirs.len()];
+            fs::write(target_dir.join(format!("n_{i:04}.key")), b"x").expect("write");
+        }
+        let err = adapter
+            .scan_harness_files(dir.path().to_str().expect("utf8"))
+            .expect_err("nested depth 0..=8 hitting 2001 must fail SCAN_ENTRY_LIMIT");
+        assert!(matches!(
+            err,
+            gantry_app::AppError::PolicyViolation { ref rule, .. } if rule == "SCAN_ENTRY_LIMIT"
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn walk_harness_dir_preserves_reparse_escape_rejection_within_visit_cap() {
+        let adapter = LocalFilesystemAdapter::new();
+        let dir = TempDir::new().expect("temp dir");
+        let outside = dir.path().join("outside_target");
+        let harness = dir.path().join(".gantry");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(&harness).expect("mkdir");
+        fs::write(outside.join("leak.md"), b"outside").expect("write outside");
+
+        let junction = harness.join("escape_link");
+        let mklink = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .output()
+            .expect("invoke mklink /J");
+        assert!(
+            mklink.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mklink.stderr)
+        );
+
+        let err = adapter
+            .scan_harness_files(dir.path().to_str().expect("utf8"))
+            .expect_err("junction inside .gantry must fail SYMLINK_REPARSE_ESCAPE");
+        assert!(matches!(
+            err,
+            gantry_app::AppError::PolicyViolation { ref rule, .. } if rule == "SYMLINK_REPARSE_ESCAPE"
+        ));
+    }
+
+    #[test]
+    fn walk_harness_dir_bounded_error_propagation_on_missing_or_deep_dir() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut out = Vec::new();
+        let mut visited = 0usize;
+        let missing = dir.path().join(".gantry/missing");
+        let err = LocalFilesystemAdapter::walk_harness_dir(
+            dir.path(),
+            &missing,
+            0,
+            &mut visited,
+            &mut out,
+        )
+        .expect_err("missing dir must map to Filesystem read_dir");
+        assert!(matches!(
+            err,
+            gantry_app::AppError::Filesystem { ref operation, .. } if operation == "read_dir"
+        ));
+
+        let deep = dir.path().join(".gantry/too_deep");
+        fs::create_dir_all(&deep).expect("mkdir deep");
+        let depth_err = LocalFilesystemAdapter::walk_harness_dir(
+            dir.path(),
+            &deep,
+            gantry_harness::MAX_SCAN_DEPTH + 1,
+            &mut visited,
+            &mut out,
+        )
+        .expect_err("exceeding max depth must fail with SCAN_DEPTH_EXCEEDED");
+        assert!(matches!(
+            depth_err,
+            gantry_app::AppError::PolicyViolation { ref rule, .. } if rule == "SCAN_DEPTH_EXCEEDED"
+        ));
     }
 }

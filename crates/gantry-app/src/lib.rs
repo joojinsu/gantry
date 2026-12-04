@@ -14,9 +14,10 @@ pub use commands::{
 };
 pub use daemon::{
     ClockPort, DaemonBootContext, DaemonConfig, DaemonControlHandle, DaemonMode, DaemonState,
-    DaemonTransportHook, NoopTransportHook, OsSingletonGuard, OsSingletonPort, OwnedDaemonSession,
-    ProcessLiveness, ProfileIdentityRef, ShutdownMode, ShutdownOutcome, SingletonAcquireOutcome,
-    SingletonCoordinator, StartupRecoveryCoordinator, StartupRecoveryReport, SystemClock,
+    DaemonStatusSnapshot, DaemonTransportHook, NoopTransportHook, OsSingletonGuard,
+    OsSingletonPort, OwnedDaemonSession, ProcessLiveness, ProfileIdentityRef, ShutdownMode,
+    ShutdownOutcome, SingletonAcquireOutcome, SingletonCoordinator, StartupRecoveryCoordinator,
+    StartupRecoveryReport, SystemClock,
 };
 pub use dto::{
     ApplyStatusSummary, ApprovalDecisionRecord, ApprovalRequestRecord, ArtifactCounts,

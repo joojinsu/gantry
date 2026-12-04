@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::client_error::{IpcClientError, IpcClientResult, IpcLocalErrorCode};
 use crate::protocol::safe_error::IpcSafeErrorEnvelope;
 use crate::protocol::version::ProtocolVersion;
 
@@ -506,6 +507,57 @@ pub struct IpcRequestEnvelope {
     pub payload: serde_json::Value,
 }
 
+/// Pre-parse Unary v1.0 wire request envelope holding `operation` as a raw `String` so the
+/// server dispatcher can map excluded `JOB_REQUIRED` ops -> `IpcAsyncJobApiRequired` and
+/// deferred event-push ops -> `IpcUnsupportedCapability` instead of serde parse failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcWireRequestEnvelope {
+    pub protocol_version: ProtocolVersion,
+    pub request_id: String,
+    pub correlation_id: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    pub actor: IpcActorContext,
+    pub operation: String,
+    pub payload: serde_json::Value,
+}
+
+/// Hard wire size limit for internal `IpcShutdownAckReceipt` transport-control frames (1,024 B).
+pub const MAX_SHUTDOWN_ACK_RECEIPT_BYTES: usize = 1_024;
+
+/// Discriminator tag for internal [`IpcShutdownAckReceipt`] control frames (not an `IpcOperation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShutdownAckReceiptKind {
+    #[serde(rename = "shutdown_ack_receipt")]
+    ShutdownAckReceipt,
+}
+
+/// Internal post-ACK transport-control receipt sent best-effort by `LocalIpcClient` after reading
+/// and validating `EngineShutdownAck`. Not part of `IpcOperation` or `PlatformApi`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcShutdownAckReceipt {
+    pub control_kind: ShutdownAckReceiptKind,
+    pub protocol_version: ProtocolVersion,
+    pub request_id: String,
+    pub correlation_id: String,
+}
+
+impl IpcShutdownAckReceipt {
+    pub fn validate_against(
+        &self,
+        expected_version: ProtocolVersion,
+        expected_request_id: &str,
+        expected_correlation_id: &str,
+    ) -> bool {
+        self.control_kind == ShutdownAckReceiptKind::ShutdownAckReceipt
+            && self.protocol_version == expected_version
+            && self.request_id == expected_request_id
+            && self.correlation_id == expected_correlation_id
+    }
+}
+
 /// Unary v1.0 wire response envelope carrying either payload or [`IpcSafeErrorEnvelope`].
 ///
 /// Raw `gantry_app::AppError` is never serialized onto this envelope.
@@ -545,6 +597,30 @@ impl IpcResponseEnvelope {
             ok: false,
             payload: None,
             error: Some(error),
+        }
+    }
+
+    /// `AUD-S1B-03` mandatory response-envelope invariant validator invoked at client decode
+    /// strictly before application/caller consumption.
+    pub fn validate_and_into_result(
+        self,
+        expected_request_id: &str,
+        expected_correlation_id: &str,
+    ) -> IpcClientResult<serde_json::Value> {
+        if self.request_id != expected_request_id || self.correlation_id != expected_correlation_id
+        {
+            return Err(IpcClientError::ProtocolViolation {
+                code: IpcLocalErrorCode::FrameDecodingInvalid,
+                after_dispatch: true,
+            });
+        }
+        match (self.ok, self.payload, self.error) {
+            (true, Some(payload), None) => Ok(payload),
+            (false, None, Some(err)) => Err(IpcClientError::Remote(err)),
+            _ => Err(IpcClientError::ProtocolViolation {
+                code: IpcLocalErrorCode::FrameDecodingInvalid,
+                after_dispatch: true,
+            }),
         }
     }
 }
@@ -588,4 +664,118 @@ pub struct EngineStatusSnapshot {
 pub struct EngineShutdownAck {
     pub accepted: bool,
     pub shutdown_phase: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client_error::IpcDispatchPhase;
+    use crate::protocol::safe_error::{IpcErrorCategory, IpcErrorCode};
+    use crate::protocol::version::CURRENT_PROTOCOL_VERSION;
+
+    #[test]
+    fn aud_s1b_03_rejects_all_contradictory_shapes_and_id_mismatches() {
+        let safe_err = IpcSafeErrorEnvelope::from_fixed(
+            IpcErrorCategory::Domain,
+            IpcErrorCode::DomainError,
+            false,
+            false,
+            None,
+        );
+
+        let invalid_cases = [
+            IpcResponseEnvelope {
+                request_id: "req-1".into(),
+                correlation_id: "cor-1".into(),
+                ok: true,
+                payload: None,
+                error: None,
+            },
+            IpcResponseEnvelope {
+                request_id: "req-1".into(),
+                correlation_id: "cor-1".into(),
+                ok: true,
+                payload: None,
+                error: Some(safe_err.clone()),
+            },
+            IpcResponseEnvelope {
+                request_id: "req-1".into(),
+                correlation_id: "cor-1".into(),
+                ok: true,
+                payload: Some(serde_json::json!({"ok": true})),
+                error: Some(safe_err.clone()),
+            },
+            IpcResponseEnvelope {
+                request_id: "req-1".into(),
+                correlation_id: "cor-1".into(),
+                ok: false,
+                payload: Some(serde_json::json!({"x": 1})),
+                error: None,
+            },
+            IpcResponseEnvelope {
+                request_id: "req-1".into(),
+                correlation_id: "cor-1".into(),
+                ok: false,
+                payload: Some(serde_json::json!({"x": 1})),
+                error: Some(safe_err.clone()),
+            },
+            IpcResponseEnvelope {
+                request_id: "req-1".into(),
+                correlation_id: "cor-1".into(),
+                ok: false,
+                payload: None,
+                error: None,
+            },
+            // Mismatched IDs on valid shapes also fail closed
+            IpcResponseEnvelope::ok("req-wrong", "cor-1", serde_json::json!({})),
+            IpcResponseEnvelope::err("req-1", "cor-wrong", safe_err),
+        ];
+
+        for bad in invalid_cases {
+            let err = bad
+                .validate_and_into_result("req-1", "cor-1")
+                .expect_err("invalid envelope must fail closed");
+            assert_eq!(err.phase(), IpcDispatchPhase::DispatchedOutcomeUnknown);
+            assert!(!err.retryable());
+            assert!(err.outcome_unknown());
+            assert!(matches!(
+                err,
+                IpcClientError::ProtocolViolation {
+                    code: IpcLocalErrorCode::FrameDecodingInvalid,
+                    after_dispatch: true
+                }
+            ));
+        }
+
+        let valid_ok = IpcResponseEnvelope::ok("req-1", "cor-1", serde_json::json!({"v": 42}))
+            .validate_and_into_result("req-1", "cor-1")
+            .expect("valid ok");
+        assert_eq!(valid_ok["v"], 42);
+    }
+
+    #[test]
+    fn shutdown_ack_receipt_contract_and_deny_unknown_fields() {
+        let receipt = IpcShutdownAckReceipt {
+            control_kind: ShutdownAckReceiptKind::ShutdownAckReceipt,
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            request_id: "req-9".into(),
+            correlation_id: "cor-9".into(),
+        };
+        assert!(receipt.validate_against(CURRENT_PROTOCOL_VERSION, "req-9", "cor-9"));
+        assert!(!receipt.validate_against(ProtocolVersion::new(2, 0), "req-9", "cor-9"));
+        assert!(!receipt.validate_against(CURRENT_PROTOCOL_VERSION, "req-x", "cor-9"));
+        assert!(!receipt.validate_against(CURRENT_PROTOCOL_VERSION, "req-9", "cor-x"));
+
+        let json = serde_json::to_string(&receipt).expect("serialize receipt");
+        assert!(json.len() <= MAX_SHUTDOWN_ACK_RECEIPT_BYTES);
+        assert!(serde_json::from_str::<IpcShutdownAckReceipt>(&json).is_ok());
+        assert!(IpcOperation::parse_wire_name("shutdown_ack_receipt").is_none());
+        assert_eq!(IpcOperation::ALL.len(), 66);
+
+        let extra = format!(
+            r#"{{"control_kind":"shutdown_ack_receipt","protocol_version":{},"request_id":"req-9","correlation_id":"cor-9","extra":1}}"#,
+            serde_json::to_string(&CURRENT_PROTOCOL_VERSION).unwrap()
+        );
+        assert!(serde_json::from_str::<IpcShutdownAckReceipt>(&extra).is_err());
+    }
 }

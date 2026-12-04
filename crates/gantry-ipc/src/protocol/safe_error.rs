@@ -93,6 +93,7 @@ pub enum IpcErrorCode {
     RootSymlinkForbidden,
     ScanArtifactLimit,
     ScanDepthExceeded,
+    ScanEntryLimit,
     SnapshotProjectMismatch,
     SymlinkReparseEscape,
     UncRootForbidden,
@@ -212,6 +213,7 @@ impl IpcErrorCode {
             Self::RootSymlinkForbidden => "ROOT_SYMLINK_FORBIDDEN",
             Self::ScanArtifactLimit => "SCAN_ARTIFACT_LIMIT",
             Self::ScanDepthExceeded => "SCAN_DEPTH_EXCEEDED",
+            Self::ScanEntryLimit => "SCAN_ENTRY_LIMIT",
             Self::SnapshotProjectMismatch => "SNAPSHOT_PROJECT_MISMATCH",
             Self::SymlinkReparseEscape => "SYMLINK_REPARSE_ESCAPE",
             Self::UncRootForbidden => "UNC_ROOT_FORBIDDEN",
@@ -956,6 +958,7 @@ fn map_policy_rule(rule: &str) -> IpcErrorCode {
         "ROOT_SYMLINK_FORBIDDEN" => IpcErrorCode::RootSymlinkForbidden,
         "SCAN_ARTIFACT_LIMIT" => IpcErrorCode::ScanArtifactLimit,
         "SCAN_DEPTH_EXCEEDED" => IpcErrorCode::ScanDepthExceeded,
+        "SCAN_ENTRY_LIMIT" => IpcErrorCode::ScanEntryLimit,
         "SNAPSHOT_PROJECT_MISMATCH" => IpcErrorCode::SnapshotProjectMismatch,
         "SYMLINK_REPARSE_ESCAPE" => IpcErrorCode::SymlinkReparseEscape,
         "UNC_ROOT_FORBIDDEN" => IpcErrorCode::UncRootForbidden,
@@ -1165,4 +1168,25 @@ pub fn has_duplicate_validation_codes<'a>(codes: impl IntoIterator<Item = &'a st
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_entry_limit_policy_rule_maps_and_serializes_cleanly() {
+        let env = project_app_error_to_wire(&AppError::PolicyViolation {
+            rule: "SCAN_ENTRY_LIMIT".to_string(),
+            message: "secret C:\\Users\\alice\\project\\.gantry exceeded 2000 entries".to_string(),
+        });
+        assert_eq!(env.category, IpcErrorCategory::PolicyViolation);
+        assert_eq!(env.code, IpcErrorCode::ScanEntryLimit);
+        assert_eq!(env.code.as_str(), "SCAN_ENTRY_LIMIT");
+        assert!(!env.retryable);
+        assert!(!env.outcome_unknown);
+        let wire = serde_json::to_string(&env).expect("serialize");
+        assert!(wire.contains("\"SCAN_ENTRY_LIMIT\""));
+        assert!(!wire.contains("C:\\Users"));
+    }
 }

@@ -10,9 +10,10 @@ use gantry_adapters::{
 };
 use gantry_app::daemon::{project_safe_error, ExternalStopSignal, SeedRuntimeFn};
 use gantry_app::{
-    AppResult, DaemonConfig, DaemonMode, DaemonState, NoopTransportHook, OwnedDaemonSession,
-    PlatformApi, PlatformApp, ProfileIdentityRef, StoragePort, SystemClock,
+    AppResult, DaemonConfig, DaemonMode, DaemonState, OwnedDaemonSession, PlatformApi, PlatformApp,
+    ProfileIdentityRef, StoragePort, SystemClock,
 };
+use gantry_ipc::{RuntimeDaemonMode, WindowsNamedPipeTransportHook};
 use gantry_storage::{DatabaseConfig, SqliteStorage};
 
 static CONSOLE_SHUTDOWN_SIGNAL: ExternalStopSignal = ExternalStopSignal::new();
@@ -182,9 +183,26 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
         ..DaemonConfig::default()
     };
 
-    // Production TCB: statically inject the concrete Windows OS Singleton Adapter ONLY.
+    // Production TCB: statically inject the concrete Windows OS Singleton Adapter + Named Pipe Transport.
     let os_port = Arc::new(WindowsOsSingletonAdapter::new());
-    let transport = Arc::new(NoopTransportHook);
+    let runtime_mode = match args.mode {
+        ModeArg::Auto => RuntimeDaemonMode::Auto,
+        ModeArg::Explicit => RuntimeDaemonMode::Explicit,
+    };
+    let transport = match WindowsNamedPipeTransportHook::new(runtime_mode) {
+        Ok(hook) => Arc::new(hook),
+        Err(err) => {
+            emit_boot_failure_stderr_json(
+                "daemon_failed_closed",
+                "transport_init",
+                DaemonState::FailedClosed,
+                &err,
+                &[],
+            );
+            return err.exit_code();
+        }
+    };
+    let transport_for_teardown = Arc::clone(&transport);
     let clock = Arc::new(SystemClock);
 
     type FenceAttacher = Box<dyn FnOnce(&str, i64) + Send + Sync>;
@@ -254,6 +272,10 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
                 &fail.error,
                 &fail.cleanup_errors,
             );
+            if transport_for_teardown.has_incomplete_teardown() {
+                let _ = std::io::stderr().flush();
+                terminate_process_incomplete_exit();
+            }
             return fail.error.exit_code();
         }
     };
@@ -273,11 +295,20 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
     let _ = std::io::stdout().flush();
 
     let final_state = session.run_until_stopped_with_signal(Some(&CONSOLE_SHUTDOWN_SIGNAL));
+    let incomplete_terminal_exit = session.is_os_guard_retained_incomplete()
+        || transport_for_teardown.has_incomplete_teardown();
+    if incomplete_terminal_exit {
+        // Leak retained OS guard (Named Mutex + LockFileEx) & unjoined heartbeat handle cleanly
+        // prior to best-effort diagnostic flush and TerminateProcess(GetCurrentProcess(), 1).
+        session.leak_retained_terminal_handles_for_process_exit();
+    }
+
     let runtime_diagnostics = session.runtime_diagnostics();
     let cleanup_errors = session.cleanup_errors();
     if !runtime_diagnostics.is_empty()
         || !cleanup_errors.is_empty()
         || final_state == DaemonState::FailedClosed
+        || incomplete_terminal_exit
     {
         let cleanup_categories: Vec<&'static str> = cleanup_errors
             .iter()
@@ -297,7 +328,7 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
                 })
             })
             .collect();
-        let event_name = if final_state == DaemonState::FailedClosed {
+        let event_name = if final_state == DaemonState::FailedClosed || incomplete_terminal_exit {
             "daemon_failed_closed"
         } else {
             "daemon_exited_with_diagnostics"
@@ -317,11 +348,27 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
         let _ = std::io::stderr().flush();
     }
 
+    if incomplete_terminal_exit {
+        terminate_process_incomplete_exit();
+    }
+
     match final_state {
         DaemonState::Stopped => 0,
         DaemonState::FailedClosed => 1,
         _ => 1,
     }
+}
+
+fn terminate_process_incomplete_exit() -> ! {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            1,
+        );
+    }
+    #[allow(unreachable_code)]
+    std::process::exit(1);
 }
 
 fn main() -> ExitCode {
