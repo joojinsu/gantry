@@ -1,53 +1,53 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gantry_adapters::{
-    BuiltinToolExecutor, LocalFilesystemAdapter, LocalPathsAdapter, MockAgentProvider,
-};
 use gantry_app::{
     AdvanceMissionInput, AppError, AppResult, ApplyStatusSummary, ApprovalRequestRecord,
-    AuditEventRecord, BindTaskGraphInput, ChangePlanDiff, ChangeRequestDetail,
-    ChangeRequestSummary, CreateChangeRequestInput, CreateMissionInput, CreateRollbackRequestInput,
-    CreateTaskInput, DenyApprovalCommand, EventPollResult, GrantApprovalCommand,
-    GraphDefinitionDetail, GraphDefinitionSummary, GraphRecoveryInspection, GraphRunDetail,
-    GraphRunSummary, GraphValidationResult, HarnessArtifactDetail, HarnessArtifactSummary,
-    HarnessOverview, HarnessScanResult, HarnessSnapshotSummary, HarnessValidationResult,
-    LoopEvaluationRecord, LoopStatusSummary, MissionDetail, MissionPlanValidationResult,
-    MissionRecoveryInspection, MissionSummary, PlatformApi, PlatformApp, PlatformInfo,
-    ProjectRecord, ProviderProfileRecord, ProviderValidationResult, RecoveryInspection,
-    RegisterProjectRequest, RegisterProviderProfileInput, RegisterToolInput, ReorderTasksInput,
-    RequestContext, RequestTaskRetryInput, ResumeGraphRunInput, RetrySafetyInspection,
-    SetChangePlanInput, SetToolAvailabilityInput, StartGraphRunInput, StorageStatus,
-    TaskAttemptRecord, TaskRecord, ToolRecord, ToolValidationResult, UpdateMissionInput,
-    UpdateProjectMetadataRequest, UpdateTaskInput, ValidateGraphInput,
+    ApproveSourceOperationInput, AsyncJobOutputView, AsyncJobRecord, AuditEventRecord,
+    BindTaskGraphInput, ChangePlanDiff, ChangeRequestDetail, ChangeRequestSummary,
+    CreateChangeRequestInput, CreateMissionInput, CreateRollbackRequestInput, CreateTaskInput,
+    DenyApprovalCommand, DenySourceOperationInput, EventPollResult, ExecuteApprovedGitCommitInput,
+    GitCommitRecord, GitDiffReport, GitRepoInfo, GitStageFilesInput, GitStatusReport,
+    GrantApprovalCommand, GraphDefinitionDetail, GraphDefinitionSummary, GraphRecoveryInspection,
+    GraphRunDetail, GraphRunSummary, GraphValidationResult, HarnessArtifactDetail,
+    HarnessArtifactSummary, HarnessOnboardingReport, HarnessOverview, HarnessScanResult,
+    HarnessSnapshotSummary, HarnessValidationResult, LoopEvaluationRecord, LoopStatusSummary,
+    MissionDetail, MissionPlanValidationResult, MissionRecoveryInspection, MissionSummary,
+    PlatformApi, PlatformInfo, ProcessExecutionRecord, ProjectExecutionConfig, ProjectRecord,
+    ProviderProfileRecord, ProviderValidationResult, RecoveryInspection, RegisterProjectRequest,
+    RegisterProviderProfileInput, RegisterToolInput, ReorderTasksInput, RequestContext,
+    RequestGitCommitApprovalInput, RequestTaskRetryInput, ResumeGraphRunInput,
+    RetrySafetyInspection, RunProcessRequest, SequentialTaskRunRecord, SetChangePlanInput,
+    SetToolAvailabilityInput, SourceApprovalRecord, StartAsyncJobInput, StartGraphRunInput,
+    StorageStatus, TaskAttemptRecord, TaskRecord, ToolRecord, ToolValidationResult,
+    UpdateMissionInput, UpdateProjectExecutionConfigInput, UpdateProjectMetadataRequest,
+    UpdateTaskInput, ValidateGraphInput,
 };
-use gantry_domain::{ChangeRequestId, GraphRunId, HarnessSnapshotId, MissionId, ProjectId, TaskId};
-use gantry_storage::{DatabaseConfig, SqliteStorage};
+use gantry_domain::{
+    AsyncJobId, ChangeRequestId, GraphRunId, HarnessSnapshotId, MissionId, ProcessExecutionId,
+    ProjectId, SequentialExecId, TaskId,
+};
+use gantry_ipc::{
+    DaemonPlatformClient, EngineShutdownAck, EngineStatusSnapshot, IpcClientKind, IpcShutdownMode,
+};
 use tauri::{AppHandle, Emitter, State};
 
-/// Thin Desktop composition state holding the exact same `PlatformApi` trait object as CLI.
+/// Thin Desktop composition state communicating exclusively with `gantry-daemon` over IPC.
 pub struct DesktopAppState {
+    pub client: Arc<DaemonPlatformClient>,
     pub api: Arc<dyn PlatformApi>,
 }
 
 impl DesktopAppState {
     pub fn initialize(db_override: Option<PathBuf>) -> AppResult<Self> {
-        let db_path = LocalPathsAdapter::resolve_database_path(db_override)?;
-        let storage = SqliteStorage::open_and_migrate(DatabaseConfig::for_path(db_path))?;
-        let fs_adapter = LocalFilesystemAdapter::new();
-        let tool_exec = BuiltinToolExecutor::new();
-        let provider = MockAgentProvider::new();
-        let app = PlatformApp::with_runtime(
-            Arc::new(storage),
-            Arc::new(fs_adapter),
-            Arc::new(tool_exec),
-            Arc::new(provider),
-        );
-        app.seed_builtin_catalog(
-            &BuiltinToolExecutor::builtin_tool_definitions(),
-            &MockAgentProvider::default_provider_profiles(),
-        )?;
-        Ok(Self { api: Arc::new(app) })
+        let client = Arc::new(DaemonPlatformClient::new(
+            db_override,
+            None,
+            IpcClientKind::Desktop,
+            "gantry-desktop",
+        )?);
+        let api: Arc<dyn PlatformApi> = client.clone();
+        Ok(Self { client, api })
     }
 
     fn gui_ctx() -> RequestContext {
@@ -943,6 +943,362 @@ fn inspect_retry_safety(
         .inspect_retry_safety(&DesktopAppState::gui_ctx(), &tid)
 }
 
+// Personal MVP: Harness Onboarding, Active Project Selection & Execution Config
+#[tauri::command]
+fn onboard_project_harness(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+) -> Result<HarnessOnboardingReport, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    let rep = state
+        .api
+        .onboard_project_harness(&DesktopAppState::gui_ctx(), &pid)?;
+    emit_ui_event(
+        &app,
+        "HarnessOnboarded",
+        serde_json::json!({ "project_id": rep.project.project_id }),
+    );
+    Ok(rep)
+}
+
+#[tauri::command]
+fn select_active_project(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+) -> Result<ProjectExecutionConfig, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    let cfg = state
+        .api
+        .select_active_project(&DesktopAppState::gui_ctx(), &pid)?;
+    emit_ui_event(
+        &app,
+        "ActiveProjectSelected",
+        serde_json::json!({ "project_id": cfg.project_id }),
+    );
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn get_active_project(
+    state: State<'_, DesktopAppState>,
+) -> Result<Option<ProjectRecord>, AppError> {
+    state.api.get_active_project(&DesktopAppState::gui_ctx())
+}
+
+#[tauri::command]
+fn get_project_execution_config(
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+) -> Result<ProjectExecutionConfig, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    state
+        .api
+        .get_project_execution_config(&DesktopAppState::gui_ctx(), &pid)
+}
+
+#[tauri::command]
+fn update_project_execution_config(
+    state: State<'_, DesktopAppState>,
+    request: UpdateProjectExecutionConfigInput,
+) -> Result<ProjectExecutionConfig, AppError> {
+    state
+        .api
+        .update_project_execution_config(&DesktopAppState::gui_ctx(), request)
+}
+
+// Personal MVP: Source Approvals, Sequential Runs & Process Executions
+#[tauri::command]
+fn list_source_approvals(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+    mission_id: Option<String>,
+) -> Result<Vec<SourceApprovalRecord>, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    let mid = mission_id.map(MissionId::parse).transpose()?;
+    state
+        .api
+        .list_source_approvals(&DesktopAppState::gui_ctx(), pid.as_ref(), mid.as_ref())
+}
+
+#[tauri::command]
+fn get_source_approval(
+    state: State<'_, DesktopAppState>,
+    approval_id: String,
+) -> Result<SourceApprovalRecord, AppError> {
+    state
+        .api
+        .get_source_approval(&DesktopAppState::gui_ctx(), &approval_id)
+}
+
+#[tauri::command]
+fn approve_source_operation(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: ApproveSourceOperationInput,
+) -> Result<SourceApprovalRecord, AppError> {
+    let rec = state
+        .api
+        .approve_source_operation(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "SourceOperationApproved",
+        serde_json::json!({ "approval_id": rec.approval_id }),
+    );
+    Ok(rec)
+}
+
+#[tauri::command]
+fn deny_source_operation(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: DenySourceOperationInput,
+) -> Result<SourceApprovalRecord, AppError> {
+    let rec = state
+        .api
+        .deny_source_operation(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "SourceOperationDenied",
+        serde_json::json!({ "approval_id": rec.approval_id }),
+    );
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_sequential_task_runs(
+    state: State<'_, DesktopAppState>,
+    mission_id: Option<String>,
+    task_id: Option<String>,
+) -> Result<Vec<SequentialTaskRunRecord>, AppError> {
+    let mid = mission_id.map(MissionId::parse).transpose()?;
+    let tid = task_id.map(TaskId::parse).transpose()?;
+    state
+        .api
+        .list_sequential_task_runs(&DesktopAppState::gui_ctx(), mid.as_ref(), tid.as_ref())
+}
+
+#[tauri::command]
+fn get_sequential_task_run(
+    state: State<'_, DesktopAppState>,
+    exec_id: String,
+) -> Result<SequentialTaskRunRecord, AppError> {
+    let eid = SequentialExecId::parse(exec_id)?;
+    state
+        .api
+        .get_sequential_task_run(&DesktopAppState::gui_ctx(), &eid)
+}
+
+#[tauri::command]
+fn run_agent_process(
+    state: State<'_, DesktopAppState>,
+    request: RunProcessRequest,
+) -> Result<ProcessExecutionRecord, AppError> {
+    state
+        .api
+        .run_agent_process(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn run_test_command(
+    state: State<'_, DesktopAppState>,
+    request: RunProcessRequest,
+) -> Result<ProcessExecutionRecord, AppError> {
+    state
+        .api
+        .run_test_command(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn list_process_executions(
+    state: State<'_, DesktopAppState>,
+    project_id: Option<String>,
+    mission_id: Option<String>,
+    task_id: Option<String>,
+) -> Result<Vec<ProcessExecutionRecord>, AppError> {
+    let pid = project_id.map(ProjectId::parse).transpose()?;
+    let mid = mission_id.map(MissionId::parse).transpose()?;
+    let tid = task_id.map(TaskId::parse).transpose()?;
+    state.api.list_process_executions(
+        &DesktopAppState::gui_ctx(),
+        pid.as_ref(),
+        mid.as_ref(),
+        tid.as_ref(),
+    )
+}
+
+#[tauri::command]
+fn get_process_execution(
+    state: State<'_, DesktopAppState>,
+    proc_id: String,
+) -> Result<ProcessExecutionRecord, AppError> {
+    let pid = ProcessExecutionId::parse(proc_id)?;
+    state
+        .api
+        .get_process_execution(&DesktopAppState::gui_ctx(), &pid)
+}
+
+// Personal MVP: Local Git Review, Explicit Staging & Approved Commit (Push Disabled)
+#[tauri::command]
+fn git_inspect_repo(
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+) -> Result<GitRepoInfo, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    state
+        .api
+        .git_inspect_repo(&DesktopAppState::gui_ctx(), &pid)
+}
+
+#[tauri::command]
+fn git_status(
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+) -> Result<GitStatusReport, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    state.api.git_status(&DesktopAppState::gui_ctx(), &pid)
+}
+
+#[tauri::command]
+fn git_diff(
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+    staged: Option<bool>,
+    files: Option<Vec<String>>,
+) -> Result<GitDiffReport, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    state.api.git_diff(
+        &DesktopAppState::gui_ctx(),
+        &pid,
+        staged.unwrap_or(false),
+        files.unwrap_or_default(),
+    )
+}
+
+#[tauri::command]
+fn git_stage_files(
+    state: State<'_, DesktopAppState>,
+    request: GitStageFilesInput,
+) -> Result<(GitStatusReport, GitDiffReport), AppError> {
+    state
+        .api
+        .git_stage_files(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn request_git_commit_approval(
+    state: State<'_, DesktopAppState>,
+    request: RequestGitCommitApprovalInput,
+) -> Result<SourceApprovalRecord, AppError> {
+    state
+        .api
+        .request_git_commit_approval(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn execute_approved_git_commit(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    request: ExecuteApprovedGitCommitInput,
+) -> Result<GitCommitRecord, AppError> {
+    let rec = state
+        .api
+        .execute_approved_git_commit(&DesktopAppState::gui_ctx(), request)?;
+    emit_ui_event(
+        &app,
+        "GitCommitCreated",
+        serde_json::json!({ "commit_record_id": rec.commit_record_id, "commit_sha": rec.commit_sha }),
+    );
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_git_commits(
+    state: State<'_, DesktopAppState>,
+    project_id: String,
+) -> Result<Vec<GitCommitRecord>, AppError> {
+    let pid = ProjectId::parse(project_id)?;
+    state
+        .api
+        .list_git_commits(&DesktopAppState::gui_ctx(), &pid)
+}
+
+// Personal MVP: Daemon Async Jobs & Engine Control
+#[tauri::command]
+fn start_async_job(
+    state: State<'_, DesktopAppState>,
+    request: StartAsyncJobInput,
+) -> Result<AsyncJobRecord, AppError> {
+    state
+        .api
+        .start_async_job(&DesktopAppState::gui_ctx(), request)
+}
+
+#[tauri::command]
+fn get_async_job(
+    state: State<'_, DesktopAppState>,
+    job_id: String,
+) -> Result<AsyncJobRecord, AppError> {
+    let jid = AsyncJobId::parse(job_id)?;
+    state.api.get_async_job(&DesktopAppState::gui_ctx(), &jid)
+}
+
+#[tauri::command]
+fn list_async_jobs(
+    state: State<'_, DesktopAppState>,
+    mission_id: Option<String>,
+) -> Result<Vec<AsyncJobRecord>, AppError> {
+    let mid = mission_id.map(MissionId::parse).transpose()?;
+    state
+        .api
+        .list_async_jobs(&DesktopAppState::gui_ctx(), mid.as_ref())
+}
+
+#[tauri::command]
+fn read_async_job_output(
+    state: State<'_, DesktopAppState>,
+    job_id: String,
+) -> Result<AsyncJobOutputView, AppError> {
+    let jid = AsyncJobId::parse(job_id)?;
+    state
+        .api
+        .read_async_job_output(&DesktopAppState::gui_ctx(), &jid)
+}
+
+#[tauri::command]
+fn cancel_async_job(
+    state: State<'_, DesktopAppState>,
+    job_id: String,
+) -> Result<AsyncJobRecord, AppError> {
+    let jid = AsyncJobId::parse(job_id)?;
+    state
+        .api
+        .cancel_async_job(&DesktopAppState::gui_ctx(), &jid)
+}
+
+#[tauri::command]
+fn engine_status(
+    state: State<'_, DesktopAppState>,
+) -> Result<Option<EngineStatusSnapshot>, AppError> {
+    state.client.try_engine_status()
+}
+
+#[tauri::command]
+fn engine_start(state: State<'_, DesktopAppState>) -> Result<EngineStatusSnapshot, AppError> {
+    state.client.engine_start()
+}
+
+#[tauri::command]
+fn engine_shutdown(
+    state: State<'_, DesktopAppState>,
+    drain_secs: Option<u64>,
+) -> Result<Option<EngineShutdownAck>, AppError> {
+    state.client.engine_shutdown(IpcShutdownMode::Drain {
+        timeout_secs: drain_secs.unwrap_or(5),
+    })
+}
+
 pub fn run() {
     let app_state = DesktopAppState::initialize(None)
         .expect("failed to initialize Gantry desktop application state");
@@ -1021,6 +1377,36 @@ pub fn run() {
             get_loop_status,
             list_loop_evaluations,
             inspect_retry_safety,
+            onboard_project_harness,
+            select_active_project,
+            get_active_project,
+            get_project_execution_config,
+            update_project_execution_config,
+            list_source_approvals,
+            get_source_approval,
+            approve_source_operation,
+            deny_source_operation,
+            list_sequential_task_runs,
+            get_sequential_task_run,
+            run_agent_process,
+            run_test_command,
+            list_process_executions,
+            get_process_execution,
+            git_inspect_repo,
+            git_status,
+            git_diff,
+            git_stage_files,
+            request_git_commit_approval,
+            execute_approved_git_commit,
+            list_git_commits,
+            start_async_job,
+            get_async_job,
+            list_async_jobs,
+            read_async_job_output,
+            cancel_async_job,
+            engine_status,
+            engine_start,
+            engine_shutdown,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gantry desktop application");
@@ -1055,9 +1441,9 @@ mod tests {
         assert_eq!(status.journal_mode, "wal");
         assert!(status.foreign_keys_enabled);
         assert_eq!(status.canonical_tables_present, 20);
-        assert_eq!(status.applied_migrations.len(), 4);
+        assert_eq!(status.applied_migrations.len(), 5);
 
-        // Verify Mission 02 Project Registry + Harness Scan + Mission 04 Loop work through DesktopAppState.
+        // Verify Mission 02 Project Registry + Harness Scan + Mission 04 Loop work through DesktopAppState (Daemon IPC).
         let ctx = RequestContext::for_gui("desktop-test");
         let proj = state
             .api
@@ -1098,5 +1484,9 @@ mod tests {
             .get_loop_status(&ctx, &mission.mission_id)
             .expect("loop status via desktop");
         assert_eq!(loop_st.mission.mission_id, mission.mission_id);
+
+        let _ = state
+            .client
+            .engine_shutdown(gantry_ipc::IpcShutdownMode::Drain { timeout_secs: 5 });
     }
 }

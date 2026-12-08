@@ -15,6 +15,7 @@ pub mod dispatcher;
 pub mod error;
 pub mod framing;
 pub mod platform;
+pub mod platform_client;
 pub mod protocol;
 pub mod server;
 pub mod token;
@@ -56,6 +57,7 @@ pub use platform::{
     named_pipe_platform_support, require_named_pipe_support_for,
     require_windows_named_pipe_support, NamedPipePlatformSupport,
 };
+pub use platform_client::DaemonPlatformClient;
 pub use protocol::operations::{
     IpcShutdownAckReceipt, IpcWireRequestEnvelope, ShutdownAckReceiptKind,
     MAX_SHUTDOWN_ACK_RECEIPT_BYTES,

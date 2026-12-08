@@ -1,37 +1,40 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use gantry_adapters::{
-    BuiltinToolExecutor, LocalFilesystemAdapter, LocalPathsAdapter, MockAgentProvider,
-};
 use gantry_app::{
-    AdvanceMissionInput, AppError, AppResult, BindTaskGraphInput, ChangePlanOperationInput,
-    CreateChangeRequestInput, CreateMissionInput, CreateRollbackRequestInput, CreateTaskInput,
-    DenyApprovalCommand, GrantApprovalCommand, MissionExecutionPolicy, PlatformApi, PlatformApp,
-    RegisterProjectRequest, RegisterToolInput, ReorderTasksInput, RequestContext,
-    RequestTaskRetryInput, ResumeGraphRunInput, SetChangePlanInput, SetToolAvailabilityInput,
-    StartGraphRunInput, ToolAvailability, UpdateProjectMetadataRequest, UpdateTaskInput,
-    ValidateGraphInput,
+    AdvanceMissionInput, AppError, AppResult, ApproveSourceOperationInput, BindTaskGraphInput,
+    ChangePlanOperationInput, CreateChangeRequestInput, CreateMissionInput,
+    CreateRollbackRequestInput, CreateTaskInput, DenyApprovalCommand, DenySourceOperationInput,
+    ExecuteApprovedGitCommitInput, GitStageFilesInput, GrantApprovalCommand,
+    MissionExecutionPolicy, PlatformApi, RegisterProjectRequest, RegisterToolInput,
+    ReorderTasksInput, RequestContext, RequestGitCommitApprovalInput, RequestTaskRetryInput,
+    ResumeGraphRunInput, RunProcessRequest, SetChangePlanInput, SetToolAvailabilityInput,
+    StartAsyncJobInput, StartGraphRunInput, ToolAvailability, UpdateProjectExecutionConfigInput,
+    UpdateProjectMetadataRequest, UpdateTaskInput, ValidateGraphInput,
 };
 use gantry_domain::{
-    ApprovalMode, ApprovalRequestId, ChangeOperationKind, ChangeOrigin, ChangeRequestId,
-    GraphRunId, HarnessSnapshotId, MissionId, PlanOrigin, ProjectId, TaskId,
+    ApprovalMode, ApprovalRequestId, AsyncJobId, ChangeOperationKind, ChangeOrigin,
+    ChangeRequestId, GraphRunId, HarnessSnapshotId, MissionId, PlanOrigin, ProcessExecutionId,
+    ProjectId, SequentialExecId, TaskId,
 };
-use gantry_storage::{DatabaseConfig, SqliteStorage};
+use gantry_ipc::{DaemonPlatformClient, IpcClientKind, IpcShutdownMode};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "gantry",
     version,
-    about = "Gantry Engineering Platform CLI (Project Registry, Harness Core, Change Governance, Graph Runtime, Tool Registry, Provider Contracts & Engineering Loop)"
+    about = "Gantry Engineering Platform CLI (Daemon IPC Personal MVP Client)"
 )]
 struct Cli {
     /// Optional path to the SQLite runtime database (defaults to platform local DB path).
     #[arg(long, global = true, value_name = "PATH")]
     db: Option<PathBuf>,
+
+    /// Optional named Gantry daemon profile (`default` or `^[a-z0-9][a-z0-9_-]{0,31}$`).
+    #[arg(long, global = true, value_name = "NAME")]
+    profile: Option<String>,
 
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -107,6 +110,31 @@ enum TopCommand {
         #[command(subcommand)]
         action: LoopSubcommand,
     },
+    /// Inspect and decide Source Approvals (Task execution & Git commit gates).
+    SourceApproval {
+        #[command(subcommand)]
+        action: SourceApprovalSubcommand,
+    },
+    /// Local Git inspection, staging, commit approval, and commit execution (Push Disabled).
+    Git {
+        #[command(subcommand)]
+        action: GitSubcommand,
+    },
+    /// Run supervised local Agent / Test processes and inspect execution history.
+    Exec {
+        #[command(subcommand)]
+        action: ExecSubcommand,
+    },
+    /// Manage Daemon Async Jobs (start, status, tail output, cancel).
+    Job {
+        #[command(subcommand)]
+        action: JobSubcommand,
+    },
+    /// Inspect, start, or shut down the background Gantry Engine Daemon.
+    Engine {
+        #[command(subcommand)]
+        action: EngineSubcommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -151,6 +179,36 @@ enum ProjectSubcommand {
     Reactivate { project_id: String },
     /// Scan and index the project's Harness artifacts safely.
     Scan { project_id: String },
+    /// Initialize (if absent) or adopt (if present) mandatory `.gantry` Harness files, then scan & validate.
+    Onboard { project_id: String },
+    /// Select the active Personal MVP project.
+    Select { project_id: String },
+    /// Show the currently active selected project.
+    Active,
+    /// Show execution config (Agent CLI & Test command) for a project.
+    ConfigGet { project_id: String },
+    /// Update Agent CLI & Test command execution config for a project.
+    ConfigSet {
+        project_id: String,
+        #[arg(long)]
+        agent_exe: Option<String>,
+        #[arg(long = "agent-arg")]
+        agent_args: Vec<String>,
+        #[arg(long)]
+        replace_agent_args: bool,
+        #[arg(long)]
+        agent_timeout: Option<u64>,
+        #[arg(long)]
+        test_exe: Option<String>,
+        #[arg(long = "test-arg")]
+        test_args: Vec<String>,
+        #[arg(long)]
+        replace_test_args: bool,
+        #[arg(long)]
+        test_timeout: Option<u64>,
+        #[arg(long)]
+        allow_self_approval: Option<bool>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -548,23 +606,165 @@ enum LoopSubcommand {
     RetrySafety { task_id: String },
 }
 
-fn compose_app(db_override: Option<PathBuf>) -> AppResult<PlatformApp> {
-    let db_path = LocalPathsAdapter::resolve_database_path(db_override)?;
-    let storage = SqliteStorage::open_and_migrate(DatabaseConfig::for_path(db_path))?;
-    let fs_adapter = LocalFilesystemAdapter::new();
-    let tool_exec = BuiltinToolExecutor::new();
-    let provider = MockAgentProvider::new();
-    let app = PlatformApp::with_runtime(
-        Arc::new(storage),
-        Arc::new(fs_adapter),
-        Arc::new(tool_exec),
-        Arc::new(provider),
-    );
-    app.seed_builtin_catalog(
-        &BuiltinToolExecutor::builtin_tool_definitions(),
-        &MockAgentProvider::default_provider_profiles(),
-    )?;
-    Ok(app)
+#[derive(Debug, Subcommand)]
+enum SourceApprovalSubcommand {
+    /// List source approvals (optionally filtered by project or mission).
+    List {
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        mission_id: Option<String>,
+    },
+    /// Show one source approval record.
+    Show { approval_id: String },
+    /// Approve a pending TaskExecution or GitCommit source operation bound to expected digest.
+    Approve {
+        approval_id: String,
+        #[arg(long)]
+        expected_digest: String,
+        #[arg(long, default_value = "Approved by CLI operator")]
+        rationale: String,
+    },
+    /// Deny a pending TaskExecution or GitCommit source operation.
+    Deny {
+        approval_id: String,
+        #[arg(long, default_value = "Denied by CLI operator")]
+        rationale: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GitSubcommand {
+    /// Inspect whether a project root is a Git repository (fails safely for non-Git).
+    Inspect { project_id: String },
+    /// Inspect working tree and index status.
+    Status { project_id: String },
+    /// Inspect unified diff (unstaged or `--staged`).
+    Diff {
+        project_id: String,
+        #[arg(long)]
+        staged: bool,
+        #[arg(long = "file")]
+        files: Vec<String>,
+    },
+    /// Explicitly stage validated file paths (rejects `.`, `-A`, `--all`, `..`, `.git`, symlinks).
+    Stage {
+        project_id: String,
+        #[arg(long = "file", required = true)]
+        files: Vec<String>,
+    },
+    /// Request a hash-bound GitCommit approval over currently staged diff.
+    CommitRequest {
+        project_id: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long = "file", required = true)]
+        files: Vec<String>,
+        #[arg(long)]
+        mission_id: Option<String>,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        exec_id: Option<String>,
+    },
+    /// Execute an approved local commit (never pushes).
+    Commit {
+        project_id: String,
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long)]
+        message: String,
+    },
+    /// List recorded local Git commits for a project.
+    Commits { project_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExecSubcommand {
+    /// Execute configured Agent CLI inside supervised sandbox with an approved TaskExecution source approval.
+    Agent {
+        project_id: String,
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long = "arg")]
+        extra_args: Vec<String>,
+    },
+    /// Execute configured Test runner inside supervised sandbox.
+    Test {
+        project_id: String,
+        #[arg(long)]
+        approval_id: Option<String>,
+        #[arg(long = "arg")]
+        extra_args: Vec<String>,
+    },
+    /// List supervised child process executions.
+    List {
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        mission_id: Option<String>,
+        #[arg(long)]
+        task_id: Option<String>,
+    },
+    /// Show detailed metadata and redacted output tail of a process execution.
+    Show { proc_id: String },
+    /// List sequential task runs for a Mission or Task.
+    Runs {
+        #[arg(long)]
+        mission_id: Option<String>,
+        #[arg(long)]
+        task_id: Option<String>,
+    },
+    /// Show one sequential task run.
+    RunShow { exec_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum JobSubcommand {
+    /// Start an async background job on the local daemon.
+    Start {
+        #[arg(long)]
+        operation: String,
+        #[arg(long, default_value = "{}")]
+        params: String,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        mission_id: Option<String>,
+        #[arg(long)]
+        task_id: Option<String>,
+    },
+    /// Get current status of an async job.
+    Get { job_id: String },
+    /// List async jobs (optionally filtered by mission).
+    List {
+        #[arg(long)]
+        mission_id: Option<String>,
+    },
+    /// Read bounded output tail & result of an async job.
+    Output { job_id: String },
+    /// Cancel a queued/running async job (triggers Job Object kill).
+    Cancel { job_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum EngineSubcommand {
+    /// Check local engine daemon status without auto-starting.
+    Status,
+    /// Ensure local engine daemon is running and ready.
+    Start,
+    /// Gracefully (or with Drain) shut down the local engine daemon.
+    Shutdown {
+        #[arg(long)]
+        drain_secs: Option<u64>,
+    },
+}
+
+fn compose_client(
+    db_override: Option<PathBuf>,
+    profile: Option<String>,
+) -> AppResult<DaemonPlatformClient> {
+    DaemonPlatformClient::new(db_override, profile, IpcClientKind::Cli, "gantry-cli")
 }
 
 fn to_json<T: serde::Serialize>(val: &T) -> String {
@@ -572,11 +772,65 @@ fn to_json<T: serde::Serialize>(val: &T) -> String {
 }
 
 fn run(cli: Cli) -> AppResult<String> {
-    let app = compose_app(cli.db)?;
+    let client = compose_client(cli.db.clone(), cli.profile.clone())?;
     let mut ctx = RequestContext::for_cli("gantry-cli");
     ctx.idempotency_key = cli.idempotency_key.clone();
 
+    if let TopCommand::Engine { action } = cli.command {
+        return match action {
+            EngineSubcommand::Status => {
+                let st = client.try_engine_status()?;
+                if cli.json {
+                    Ok(to_json(&st))
+                } else if let Some(snap) = st {
+                    Ok(format!(
+                        "Engine Running | instance={} | pid={} | state={:?} | phase={} | fencing={} | heavy_ops={}",
+                        snap.instance_id,
+                        snap.pid,
+                        snap.daemon_state,
+                        snap.shutdown_phase,
+                        snap.singleton_fencing_token,
+                        snap.active_heavy_ops
+                    ))
+                } else {
+                    Ok("Engine Not Running".to_string())
+                }
+            }
+            EngineSubcommand::Start => {
+                let snap = client.engine_start()?;
+                if cli.json {
+                    Ok(to_json(&snap))
+                } else {
+                    Ok(format!(
+                        "Engine Started | instance={} | pid={} | state={:?}",
+                        snap.instance_id, snap.pid, snap.daemon_state
+                    ))
+                }
+            }
+            EngineSubcommand::Shutdown { drain_secs } => {
+                let mode = match drain_secs {
+                    Some(timeout_secs) => IpcShutdownMode::Drain { timeout_secs },
+                    None => IpcShutdownMode::Drain { timeout_secs: 5 },
+                };
+                let ack = client.engine_shutdown(mode)?;
+                if cli.json {
+                    Ok(to_json(&ack))
+                } else if let Some(a) = ack {
+                    Ok(format!(
+                        "Engine Shutdown accepted={} (phase={})",
+                        a.accepted, a.shutdown_phase
+                    ))
+                } else {
+                    Ok("Engine Already Stopped".to_string())
+                }
+            }
+        };
+    }
+
+    let app: &dyn PlatformApi = &client;
+
     match cli.command {
+        TopCommand::Engine { .. } => unreachable!("handled above"),
         TopCommand::Platform {
             action: PlatformSubcommand::Info,
         } => {
@@ -767,6 +1021,111 @@ fn run(cli: Cli) -> AppResult<String> {
                         scan.warning_count,
                         scan.error_count,
                         scan.content_digest
+                    ))
+                }
+            }
+            ProjectSubcommand::Onboard { project_id } => {
+                let pid = ProjectId::parse(project_id)?;
+                let rep = app.onboard_project_harness(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&rep))
+                } else {
+                    Ok(format!(
+                        "Onboarded {} ({:?}): created={} | git_repo={} | validation={:?} | snapshot={:?}",
+                        rep.project.project_id,
+                        rep.action,
+                        rep.created_files.len(),
+                        rep.git_repo.is_git_repo,
+                        rep.validation.status,
+                        rep.baseline_snapshot_id
+                    ))
+                }
+            }
+            ProjectSubcommand::Select { project_id } => {
+                let pid = ProjectId::parse(project_id)?;
+                let cfg = app.select_active_project(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&cfg))
+                } else {
+                    Ok(format!(
+                        "Selected active project {} (is_git_repo={})",
+                        cfg.project_id, cfg.is_git_repo
+                    ))
+                }
+            }
+            ProjectSubcommand::Active => {
+                let rec = app.get_active_project(&ctx)?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else if let Some(p) = rec {
+                    Ok(format!(
+                        "Active Project: {} ({}) | Root: {}",
+                        p.name, p.project_id, p.display_root_path
+                    ))
+                } else {
+                    Ok("No active project selected.".to_string())
+                }
+            }
+            ProjectSubcommand::ConfigGet { project_id } => {
+                let pid = ProjectId::parse(project_id)?;
+                let cfg = app.get_project_execution_config(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&cfg))
+                } else {
+                    Ok(format!(
+                        "Config {} | active={} | git={} | agent={:?} {:?} ({}s) | test={:?} {:?} ({}s)",
+                        cfg.project_id,
+                        cfg.is_active_selected,
+                        cfg.is_git_repo,
+                        cfg.agent_executable,
+                        cfg.agent_args,
+                        cfg.agent_timeout_secs,
+                        cfg.test_executable,
+                        cfg.test_args,
+                        cfg.test_timeout_secs
+                    ))
+                }
+            }
+            ProjectSubcommand::ConfigSet {
+                project_id,
+                agent_exe,
+                agent_args,
+                replace_agent_args,
+                agent_timeout,
+                test_exe,
+                test_args,
+                replace_test_args,
+                test_timeout,
+                allow_self_approval,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let cfg = app.update_project_execution_config(
+                    &ctx,
+                    UpdateProjectExecutionConfigInput {
+                        project_id: pid,
+                        agent_executable: agent_exe,
+                        agent_args: if replace_agent_args || !agent_args.is_empty() {
+                            Some(agent_args)
+                        } else {
+                            None
+                        },
+                        agent_timeout_secs: agent_timeout,
+                        test_executable: test_exe,
+                        test_args: if replace_test_args || !test_args.is_empty() {
+                            Some(test_args)
+                        } else {
+                            None
+                        },
+                        test_timeout_secs: test_timeout,
+                        allow_self_approval,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&cfg))
+                } else {
+                    Ok(format!(
+                        "Updated config {} | agent={:?} | test={:?}",
+                        cfg.project_id, cfg.agent_executable, cfg.test_executable
                     ))
                 }
             }
@@ -2196,6 +2555,444 @@ fn run(cli: Cli) -> AppResult<String> {
                         insp.assessment.decision,
                         insp.assessment.reason_code,
                         insp.assessment.reason
+                    ))
+                }
+            }
+        },
+        TopCommand::SourceApproval { action } => match action {
+            SourceApprovalSubcommand::List {
+                project_id,
+                mission_id,
+            } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let mid = mission_id.map(MissionId::parse).transpose()?;
+                let list = app.list_source_approvals(&ctx, pid.as_ref(), mid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else if list.is_empty() {
+                    Ok("No source approvals found.".to_string())
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                "{} | {:?} | {:?} | digest={} | {}",
+                                a.approval_id,
+                                a.approval_kind,
+                                a.status,
+                                a.diff_or_op_digest,
+                                a.summary
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            SourceApprovalSubcommand::Show { approval_id } => {
+                let rec = app.get_source_approval(&ctx, &approval_id)?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!(
+                        "Approval {} ({:?} -> {:?})\nDigest: {}\nSummary: {}",
+                        rec.approval_id,
+                        rec.approval_kind,
+                        rec.status,
+                        rec.diff_or_op_digest,
+                        rec.summary
+                    ))
+                }
+            }
+            SourceApprovalSubcommand::Approve {
+                approval_id,
+                expected_digest,
+                rationale,
+            } => {
+                let rec = app.approve_source_operation(
+                    &ctx,
+                    ApproveSourceOperationInput {
+                        approval_id,
+                        expected_digest,
+                        rationale,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!("Approved {} -> {:?}", rec.approval_id, rec.status))
+                }
+            }
+            SourceApprovalSubcommand::Deny {
+                approval_id,
+                rationale,
+            } => {
+                let rec = app.deny_source_operation(
+                    &ctx,
+                    DenySourceOperationInput {
+                        approval_id,
+                        rationale,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!("Denied {} -> {:?}", rec.approval_id, rec.status))
+                }
+            }
+        },
+        TopCommand::Git { action } => match action {
+            GitSubcommand::Inspect { project_id } => {
+                let pid = ProjectId::parse(project_id)?;
+                let info = app.git_inspect_repo(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&info))
+                } else {
+                    Ok(format!(
+                        "Git Repo: {} | branch={} | head={} | dirty={}",
+                        info.is_git_repo, info.current_branch, info.head_sha, info.is_dirty
+                    ))
+                }
+            }
+            GitSubcommand::Status { project_id } => {
+                let pid = ProjectId::parse(project_id)?;
+                let st = app.git_status(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&st))
+                } else {
+                    Ok(format!(
+                        "Branch: {} ({}) | entries={}",
+                        st.repo.current_branch,
+                        st.repo.head_sha,
+                        st.entries.len()
+                    ))
+                }
+            }
+            GitSubcommand::Diff {
+                project_id,
+                staged,
+                files,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let diff = app.git_diff(&ctx, &pid, staged, files)?;
+                if cli.json {
+                    Ok(to_json(&diff))
+                } else {
+                    Ok(format!(
+                        "Diff (staged={}, digest={}):\n{}",
+                        diff.staged, diff.diff_digest, diff.diff_text
+                    ))
+                }
+            }
+            GitSubcommand::Stage { project_id, files } => {
+                let pid = ProjectId::parse(project_id)?;
+                let (st, diff) = app.git_stage_files(
+                    &ctx,
+                    GitStageFilesInput {
+                        project_id: pid,
+                        files,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&serde_json::json!({ "status": st, "diff": diff })))
+                } else {
+                    Ok(format!(
+                        "Staged files -> staged_digest={} (dirty={})",
+                        diff.diff_digest, st.repo.is_dirty
+                    ))
+                }
+            }
+            GitSubcommand::CommitRequest {
+                project_id,
+                message,
+                files,
+                mission_id,
+                task_id,
+                exec_id,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let mid = mission_id.map(MissionId::parse).transpose()?;
+                let tid = task_id.map(TaskId::parse).transpose()?;
+                let eid = exec_id.map(SequentialExecId::parse).transpose()?;
+                let rec = app.request_git_commit_approval(
+                    &ctx,
+                    RequestGitCommitApprovalInput {
+                        project_id: pid,
+                        mission_id: mid,
+                        task_id: tid,
+                        exec_id: eid,
+                        selected_files: files,
+                        commit_message: message,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!(
+                        "Created GitCommit approval {} | digest={}",
+                        rec.approval_id, rec.diff_or_op_digest
+                    ))
+                }
+            }
+            GitSubcommand::Commit {
+                project_id,
+                approval_id,
+                message,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let rec = app.execute_approved_git_commit(
+                    &ctx,
+                    ExecuteApprovedGitCommitInput {
+                        project_id: pid,
+                        approval_id,
+                        commit_message: message,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!(
+                        "Committed {} on {} (sha={}, Push Disabled)",
+                        rec.commit_record_id, rec.branch_name, rec.commit_sha
+                    ))
+                }
+            }
+            GitSubcommand::Commits { project_id } => {
+                let pid = ProjectId::parse(project_id)?;
+                let list = app.list_git_commits(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{} | {} | {} | {}",
+                                c.commit_record_id, c.branch_name, c.commit_sha, c.commit_message
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+        },
+        TopCommand::Exec { action } => match action {
+            ExecSubcommand::Agent {
+                project_id,
+                approval_id,
+                extra_args,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let rec = app.run_agent_process(
+                    &ctx,
+                    RunProcessRequest {
+                        project_id: pid,
+                        mission_id: None,
+                        task_id: None,
+                        exec_id: None,
+                        job_id: None,
+                        approval_id: Some(approval_id),
+                        prompt_or_extra_args: extra_args,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!(
+                        "Agent Process {}: {:?} (exit={:?})",
+                        rec.proc_id, rec.status, rec.exit_code
+                    ))
+                }
+            }
+            ExecSubcommand::Test {
+                project_id,
+                approval_id,
+                extra_args,
+            } => {
+                let pid = ProjectId::parse(project_id)?;
+                let rec = app.run_test_command(
+                    &ctx,
+                    RunProcessRequest {
+                        project_id: pid,
+                        mission_id: None,
+                        task_id: None,
+                        exec_id: None,
+                        job_id: None,
+                        approval_id,
+                        prompt_or_extra_args: extra_args,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!(
+                        "Test Process {}: {:?} (exit={:?})",
+                        rec.proc_id, rec.status, rec.exit_code
+                    ))
+                }
+            }
+            ExecSubcommand::List {
+                project_id,
+                mission_id,
+                task_id,
+            } => {
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let mid = mission_id.map(MissionId::parse).transpose()?;
+                let tid = task_id.map(TaskId::parse).transpose()?;
+                let list =
+                    app.list_process_executions(&ctx, pid.as_ref(), mid.as_ref(), tid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} | {:?} | {:?} | exit={:?} | {}",
+                                p.proc_id, p.kind, p.status, p.exit_code, p.executable
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            ExecSubcommand::Show { proc_id } => {
+                let pid = ProcessExecutionId::parse(proc_id)?;
+                let rec = app.get_process_execution(&ctx, &pid)?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!(
+                        "Process {} ({:?} -> {:?}, exit={:?})\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                        rec.proc_id,
+                        rec.kind,
+                        rec.status,
+                        rec.exit_code,
+                        rec.stdout_redacted,
+                        rec.stderr_redacted
+                    ))
+                }
+            }
+            ExecSubcommand::Runs {
+                mission_id,
+                task_id,
+            } => {
+                let mid = mission_id.map(MissionId::parse).transpose()?;
+                let tid = task_id.map(TaskId::parse).transpose()?;
+                let list = app.list_sequential_task_runs(&ctx, mid.as_ref(), tid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{} | task={} | att={} | {:?} | approval={:?}",
+                                r.exec_id, r.task_id, r.attempt_no, r.status, r.approval_id
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            ExecSubcommand::RunShow { exec_id } => {
+                let eid = SequentialExecId::parse(exec_id)?;
+                let rec = app.get_sequential_task_run(&ctx, &eid)?;
+                if cli.json {
+                    Ok(to_json(&rec))
+                } else {
+                    Ok(format!(
+                        "SequentialRun {} | task={} | att={} | {:?} | agent={:?} | test={:?}",
+                        rec.exec_id,
+                        rec.task_id,
+                        rec.attempt_no,
+                        rec.status,
+                        rec.agent_exec_id,
+                        rec.test_exec_id
+                    ))
+                }
+            }
+        },
+        TopCommand::Job { action } => match action {
+            JobSubcommand::Start {
+                operation,
+                params,
+                project_id,
+                mission_id,
+                task_id,
+            } => {
+                let params_json: serde_json::Value =
+                    serde_json::from_str(&params).map_err(|e| AppError::ValidationFailed {
+                        message: format!("invalid --params JSON: {e}"),
+                        diagnostics: vec![],
+                    })?;
+                let pid = project_id.map(ProjectId::parse).transpose()?;
+                let mid = mission_id.map(MissionId::parse).transpose()?;
+                let tid = task_id.map(TaskId::parse).transpose()?;
+                let job = app.start_async_job(
+                    &ctx,
+                    StartAsyncJobInput {
+                        project_id: pid,
+                        mission_id: mid,
+                        task_id: tid,
+                        operation,
+                        params_json,
+                    },
+                )?;
+                if cli.json {
+                    Ok(to_json(&job))
+                } else {
+                    Ok(format!(
+                        "Started AsyncJob {} ({}, {:?})",
+                        job.job_id, job.operation, job.status
+                    ))
+                }
+            }
+            JobSubcommand::Get { job_id } => {
+                let jid = AsyncJobId::parse(job_id)?;
+                let job = app.get_async_job(&ctx, &jid)?;
+                if cli.json {
+                    Ok(to_json(&job))
+                } else {
+                    Ok(format!(
+                        "AsyncJob {} ({}) -> {:?}",
+                        job.job_id, job.operation, job.status
+                    ))
+                }
+            }
+            JobSubcommand::List { mission_id } => {
+                let mid = mission_id.map(MissionId::parse).transpose()?;
+                let list = app.list_async_jobs(&ctx, mid.as_ref())?;
+                if cli.json {
+                    Ok(to_json(&list))
+                } else {
+                    Ok(list
+                        .iter()
+                        .map(|j| format!("{} | {} | {:?}", j.job_id, j.operation, j.status))
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            JobSubcommand::Output { job_id } => {
+                let jid = AsyncJobId::parse(job_id)?;
+                let view = app.read_async_job_output(&ctx, &jid)?;
+                if cli.json {
+                    Ok(to_json(&view))
+                } else {
+                    Ok(format!(
+                        "AsyncJob {} ({:?}):\n{}",
+                        view.job_id, view.status, view.output_tail
+                    ))
+                }
+            }
+            JobSubcommand::Cancel { job_id } => {
+                let jid = AsyncJobId::parse(job_id)?;
+                let job = app.cancel_async_job(&ctx, &jid)?;
+                if cli.json {
+                    Ok(to_json(&job))
+                } else {
+                    Ok(format!(
+                        "Cancelled AsyncJob {} ({:?})",
+                        job.job_id, job.status
                     ))
                 }
             }

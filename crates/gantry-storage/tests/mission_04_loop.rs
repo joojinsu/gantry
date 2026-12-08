@@ -1428,8 +1428,9 @@ fn mission_04_budget_exceeded_pause_resume_cancel_idempotency_locks_and_v3_upgra
         SqliteStorage::open_and_migrate(DatabaseConfig::for_path(up_db_path)).expect("upgrade v4"),
     );
     let st4 = v4_storage.get_storage_status().expect("st4");
-    assert_eq!(st4.applied_migrations.len(), 4);
+    assert_eq!(st4.applied_migrations.len(), 5);
     assert_eq!(st4.applied_migrations[3].version, 4);
+    assert_eq!(st4.applied_migrations[4].version, 5);
     assert!(st4.quick_check_ok);
 
     let v4_app = PlatformApp::with_runtime(

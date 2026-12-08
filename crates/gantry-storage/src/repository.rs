@@ -1,26 +1,30 @@
 use chrono::Duration;
 use gantry_app::{
-    AppError, AppResult, ApprovalDecisionRecord, ApprovalRequestRecord, AuditEventRecord,
-    BindTaskGraphRow, ChangeItemRecord, ChangeRequestSummary, CheckpointRecord, CommitScanPayload,
-    EventEnvelope, ExecutionLockInfo, GraphNodeExecutionRecord, GraphRunSnapshotRow,
-    GraphRunSummary, HarnessArtifactSummary, HarnessSnapshotSummary, HarnessValidationResult,
-    IdempotencyCheckOutcome, JournalEntryRecord, LoopEvaluationRecord, MissionStatePatch,
-    MissionSummary, NewApprovalRequestRow, NewAuditEventRow, NewChangeRequestRow,
-    NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow, NewGraphRunRow,
-    NewLoopEvaluationRow, NewMissionRow, NewNodeApprovalRequestRow, NewNodeExecutionRow,
-    NewProjectRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow, NewToolInvocationRow,
-    ProjectRecord, RenewedLockInfo, ReplacePlanPayload, RunValidationReportRecord, StoragePort,
-    StorageStatus, TaskAttemptPatch, TaskAttemptRecord, TaskRecord, TaskStatePatch,
-    ToolInvocationRecord, VerifiedDeadOwnerProof, SINGLETON_LOCK_KEY,
-    SINGLETON_RELEASED_OWNER_PREFIX,
+    AppError, AppResult, ApprovalDecisionRecord, ApprovalRequestRecord, AsyncJobPatch,
+    AsyncJobRecord, AuditEventRecord, BindTaskGraphRow, ChangeItemRecord, ChangeRequestSummary,
+    CheckpointRecord, CommitScanPayload, EventEnvelope, ExecutionLockInfo, GitCommitRecord,
+    GraphNodeExecutionRecord, GraphRunSnapshotRow, GraphRunSummary, HarnessArtifactSummary,
+    HarnessSnapshotSummary, HarnessValidationResult, IdempotencyCheckOutcome, JournalEntryRecord,
+    LoopEvaluationRecord, MissionStatePatch, MissionSummary, NewApprovalRequestRow, NewAsyncJobRow,
+    NewAuditEventRow, NewChangeRequestRow, NewChangeValidationRow, NewCheckpointRow,
+    NewEventStreamRow, NewGitCommitRow, NewGraphRunRow, NewLoopEvaluationRow, NewMissionRow,
+    NewNodeApprovalRequestRow, NewNodeExecutionRow, NewProcessExecutionRow, NewProjectRow,
+    NewRunValidationReportRow, NewSequentialTaskRunRow, NewSourceApprovalRow, NewTaskAttemptRow,
+    NewTaskRow, NewToolInvocationRow, ProcessExecutionPatch, ProcessExecutionRecord,
+    ProjectExecutionConfig, ProjectRecord, RenewedLockInfo, ReplacePlanPayload,
+    RunValidationReportRecord, SequentialTaskRunPatch, SequentialTaskRunRecord,
+    SourceApprovalRecord, StoragePort, StorageStatus, TaskAttemptPatch, TaskAttemptRecord,
+    TaskRecord, TaskStatePatch, ToolInvocationRecord, UpsertProjectExecutionConfigRow,
+    VerifiedDeadOwnerProof, SINGLETON_LOCK_KEY, SINGLETON_RELEASED_OWNER_PREFIX,
 };
 use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
-    ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId, ChangeRequestStatus,
-    CorrelationId, ExpectedFileState, GraphRunId, GraphRunStatus, HarnessArtifactId,
-    HarnessDiagnostic, HarnessSnapshotId, ItemApplyState, MissionId, NodeExecutionId,
-    NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus, ProtectionLevel, ScanId, TaskId,
-    UtcTimestamp, ValidationReportId, ValidationStatus,
+    AsyncJobId, ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId,
+    ChangeRequestStatus, CorrelationId, ExpectedFileState, GraphRunId, GraphRunStatus,
+    HarnessArtifactId, HarnessDiagnostic, HarnessSnapshotId, ItemApplyState, MissionId,
+    NodeExecutionId, NodeExecutionStatus, PlanOrigin, ProcessExecutionId, ProjectId, ProjectStatus,
+    ProtectionLevel, ScanId, SequentialExecId, TaskId, UtcTimestamp, ValidationReportId,
+    ValidationStatus,
 };
 use gantry_graph::{
     AgentProviderProfile, GraphRunUsage, ProviderAvailability, ToolAvailability, ToolDefinition,
@@ -1986,6 +1990,153 @@ impl StoragePort for SqliteStorage {
 
     fn list_orphan_graph_runs_for_task(&self, task_id: &TaskId) -> AppResult<Vec<GraphRunSummary>> {
         self.list_orphan_graph_runs_for_task_impl(task_id)
+    }
+
+    fn upsert_project_execution_config(
+        &self,
+        cfg: &UpsertProjectExecutionConfigRow,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.upsert_project_execution_config_impl(cfg)
+    }
+
+    fn get_project_execution_config(
+        &self,
+        project_id: &ProjectId,
+    ) -> AppResult<Option<ProjectExecutionConfig>> {
+        self.get_project_execution_config_impl(project_id)
+    }
+
+    fn set_active_selected_project(
+        &self,
+        project_id: &ProjectId,
+        now_utc: &str,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.set_active_selected_project_impl(project_id, now_utc)
+    }
+
+    fn get_active_selected_project_id(&self) -> AppResult<Option<ProjectId>> {
+        self.get_active_selected_project_id_impl()
+    }
+
+    fn insert_source_approval(
+        &self,
+        row: &NewSourceApprovalRow,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.insert_source_approval_impl(row)
+    }
+
+    fn get_source_approval(&self, approval_id: &str) -> AppResult<Option<SourceApprovalRecord>> {
+        self.get_source_approval_impl(approval_id)
+    }
+
+    fn list_source_approvals(
+        &self,
+        project_id: Option<&ProjectId>,
+        mission_id: Option<&MissionId>,
+    ) -> AppResult<Vec<SourceApprovalRecord>> {
+        self.list_source_approvals_impl(project_id, mission_id)
+    }
+
+    fn decide_source_approval(
+        &self,
+        approval_id: &str,
+        status: ApprovalRequestStatus,
+        decided_by: &str,
+        rationale: &str,
+        decided_at: &str,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.decide_source_approval_impl(approval_id, status, decided_by, rationale, decided_at)
+    }
+
+    fn insert_sequential_task_run(
+        &self,
+        row: &NewSequentialTaskRunRow,
+    ) -> AppResult<SequentialTaskRunRecord> {
+        self.insert_sequential_task_run_impl(row)
+    }
+
+    fn update_sequential_task_run(
+        &self,
+        patch: &SequentialTaskRunPatch,
+    ) -> AppResult<SequentialTaskRunRecord> {
+        self.update_sequential_task_run_impl(patch)
+    }
+
+    fn get_sequential_task_run(
+        &self,
+        exec_id: &SequentialExecId,
+    ) -> AppResult<Option<SequentialTaskRunRecord>> {
+        self.get_sequential_task_run_impl(exec_id)
+    }
+
+    fn list_sequential_task_runs(
+        &self,
+        mission_id: Option<&MissionId>,
+        task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<SequentialTaskRunRecord>> {
+        self.list_sequential_task_runs_impl(mission_id, task_id)
+    }
+
+    fn insert_process_execution(
+        &self,
+        row: &NewProcessExecutionRow,
+    ) -> AppResult<ProcessExecutionRecord> {
+        self.insert_process_execution_impl(row)
+    }
+
+    fn update_process_execution(
+        &self,
+        patch: &ProcessExecutionPatch,
+    ) -> AppResult<ProcessExecutionRecord> {
+        self.update_process_execution_impl(patch)
+    }
+
+    fn get_process_execution(
+        &self,
+        proc_id: &ProcessExecutionId,
+    ) -> AppResult<Option<ProcessExecutionRecord>> {
+        self.get_process_execution_impl(proc_id)
+    }
+
+    fn list_process_executions(
+        &self,
+        project_id: Option<&ProjectId>,
+        mission_id: Option<&MissionId>,
+        task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<ProcessExecutionRecord>> {
+        self.list_process_executions_impl(project_id, mission_id, task_id)
+    }
+
+    fn insert_git_commit_record(&self, row: &NewGitCommitRow) -> AppResult<GitCommitRecord> {
+        self.insert_git_commit_record_impl(row)
+    }
+
+    fn list_git_commit_records(&self, project_id: &ProjectId) -> AppResult<Vec<GitCommitRecord>> {
+        self.list_git_commit_records_impl(project_id)
+    }
+
+    fn insert_async_job(&self, row: &NewAsyncJobRow) -> AppResult<AsyncJobRecord> {
+        self.insert_async_job_impl(row)
+    }
+
+    fn update_async_job(&self, patch: &AsyncJobPatch) -> AppResult<AsyncJobRecord> {
+        self.update_async_job_impl(patch)
+    }
+
+    fn get_async_job(&self, job_id: &AsyncJobId) -> AppResult<Option<AsyncJobRecord>> {
+        self.get_async_job_impl(job_id)
+    }
+
+    fn list_async_jobs(&self, mission_id: Option<&MissionId>) -> AppResult<Vec<AsyncJobRecord>> {
+        self.list_async_jobs_impl(mission_id)
+    }
+
+    fn has_v5_mvp_schema(&self) -> bool {
+        self.has_v5_mvp_schema_impl()
+    }
+
+    fn mark_inflight_mvp_rows_interrupted(&self, now_utc: &str) -> AppResult<u64> {
+        self.mark_inflight_mvp_rows_interrupted_impl(now_utc)
     }
 }
 

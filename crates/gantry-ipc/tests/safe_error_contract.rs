@@ -506,3 +506,70 @@ fn legacy_display_app_error_never_creates_empty_not_found_id() {
     assert_eq!(conflict_remote.cli_exit_code(), 4);
     assert_eq!(conflict_remote.to_legacy_display_app_error().exit_code(), 4);
 }
+
+#[test]
+fn aud_s1b_01_unsupported_operation_messages_match_error_code() {
+    let async_err = IpcClientError::UnsupportedOperation {
+        code: IpcErrorCode::IpcAsyncJobApiRequired,
+    };
+    assert_eq!(
+        async_err.to_legacy_display_app_error(),
+        AppError::Domain {
+            message: "operation requires async job API in a later protocol revision".to_string(),
+        }
+    );
+
+    let cap_err = IpcClientError::UnsupportedOperation {
+        code: IpcErrorCode::IpcUnsupportedCapability,
+    };
+    assert_eq!(
+        cap_err.to_legacy_display_app_error(),
+        AppError::Domain {
+            message: "operation requires an unsupported IPC capability".to_string(),
+        }
+    );
+
+    let other_err = IpcClientError::UnsupportedOperation {
+        code: IpcErrorCode::DomainError,
+    };
+    assert_eq!(
+        other_err.to_legacy_display_app_error(),
+        AppError::Domain {
+            message: "unsupported IPC operation: DOMAIN_ERROR".to_string(),
+        }
+    );
+}
+
+#[test]
+fn mvp_policy_conflict_and_fs_codes_preserve_specific_wire_mappings() {
+    let pol = project_app_error_to_wire(&AppError::PolicyViolation {
+        rule: "PROJECT_NOT_ONBOARDED".to_string(),
+        message: "onboard C:\\Users\\secret\\repo".to_string(),
+    });
+    assert_eq!(pol.code, IpcErrorCode::ProjectNotOnboarded);
+    assert!(!pol.summary.contains("C:\\Users"));
+
+    let git_env = project_app_error_to_wire(&AppError::PolicyViolation {
+        rule: "GIT_STAGE_FORBIDDEN_PATH".to_string(),
+        message: "secret .env".to_string(),
+    });
+    assert_eq!(git_env.code, IpcErrorCode::GitStageForbiddenPath);
+
+    let git_path = project_app_error_to_wire(&AppError::PolicyViolation {
+        rule: "GIT_EXPLICIT_PATH_REQUIRED".to_string(),
+        message: "bad arg".to_string(),
+    });
+    assert_eq!(git_path.code, IpcErrorCode::GitExplicitPathRequired);
+
+    let drift = project_app_error_to_wire(&AppError::Conflict {
+        kind: "STAGED_DIFF_DRIFT_DETECTED".to_string(),
+        message: "digest mismatch".to_string(),
+    });
+    assert_eq!(drift.code, IpcErrorCode::StagedDiffDriftDetected);
+
+    let fs_op = project_app_error_to_wire(&AppError::Filesystem {
+        operation: "git_add_explicit".to_string(),
+        message: "C:\\Users\\secret\\repo".to_string(),
+    });
+    assert_eq!(fs_op.code, IpcErrorCode::FilesystemWriteFailed);
+}

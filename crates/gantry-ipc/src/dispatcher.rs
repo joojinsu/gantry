@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
 use gantry_app::{
-    ActorRef, AppError, BindTaskGraphInput, CreateChangeRequestInput, CreateMissionInput,
-    CreateRollbackRequestInput, CreateTaskInput, DaemonControlHandle, DaemonState,
-    DenyApprovalCommand, GrantApprovalCommand, PlatformApi, RegisterProjectRequest,
+    ActorRef, AppError, ApproveSourceOperationInput, BindTaskGraphInput, CreateChangeRequestInput,
+    CreateMissionInput, CreateRollbackRequestInput, CreateTaskInput, DaemonControlHandle,
+    DaemonState, DenyApprovalCommand, DenySourceOperationInput, ExecuteApprovedGitCommitInput,
+    GitStageFilesInput, GrantApprovalCommand, PlatformApi, RegisterProjectRequest,
     RegisterProviderProfileInput, RegisterToolInput, ReorderTasksInput, RequestContext,
-    SetChangePlanInput, SetToolAvailabilityInput, UpdateMissionInput, UpdateProjectMetadataRequest,
-    UpdateTaskInput, ValidateGraphInput,
+    RequestGitCommitApprovalInput, SetChangePlanInput, SetToolAvailabilityInput,
+    StartAsyncJobInput, UpdateMissionInput, UpdateProjectExecutionConfigInput,
+    UpdateProjectMetadataRequest, UpdateTaskInput, ValidateGraphInput,
 };
 use gantry_domain::{
-    ChangeRequestId, CorrelationId, GraphRunId, HarnessSnapshotId, MissionId, ProjectId, TaskId,
+    AsyncJobId, ChangeRequestId, CorrelationId, GraphRunId, HarnessSnapshotId, MissionId,
+    ProcessExecutionId, ProjectId, SequentialExecId, TaskId,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -126,6 +129,76 @@ struct MissionIdParams {
 #[serde(deny_unknown_fields)]
 struct TaskIdParams {
     task_id: TaskId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalIdStrParams {
+    approval_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionalProjectMissionParams {
+    #[serde(default)]
+    project_id: Option<ProjectId>,
+    #[serde(default)]
+    mission_id: Option<MissionId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionalMissionTaskParams {
+    #[serde(default)]
+    mission_id: Option<MissionId>,
+    #[serde(default)]
+    task_id: Option<TaskId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionalProjectMissionTaskParams {
+    #[serde(default)]
+    project_id: Option<ProjectId>,
+    #[serde(default)]
+    mission_id: Option<MissionId>,
+    #[serde(default)]
+    task_id: Option<TaskId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionalMissionIdParams {
+    #[serde(default)]
+    mission_id: Option<MissionId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SequentialExecIdParams {
+    exec_id: SequentialExecId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessExecutionIdParams {
+    proc_id: ProcessExecutionId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AsyncJobIdParams {
+    job_id: AsyncJobId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitDiffParams {
+    project_id: ProjectId,
+    #[serde(default)]
+    staged: bool,
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 pub enum PreParsedWireOp {
@@ -785,6 +858,119 @@ impl IpcDispatcher {
             IpcOperation::InspectRetrySafety => {
                 let p: TaskIdParams = decode_domain_params(payload)?;
                 to_json_value(&api.inspect_retry_safety(ctx, &p.task_id)?)
+            }
+            IpcOperation::OnboardProjectHarness => {
+                let p: ProjectIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.onboard_project_harness(ctx, &p.project_id)?)
+            }
+            IpcOperation::SelectActiveProject => {
+                let p: ProjectIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.select_active_project(ctx, &p.project_id)?)
+            }
+            IpcOperation::GetActiveProject => {
+                decode_domain_params::<EmptyParams>(payload)?;
+                to_json_value(&api.get_active_project(ctx)?)
+            }
+            IpcOperation::GetProjectExecutionConfig => {
+                let p: ProjectIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.get_project_execution_config(ctx, &p.project_id)?)
+            }
+            IpcOperation::UpdateProjectExecutionConfig => {
+                let req: UpdateProjectExecutionConfigInput = decode_domain_params(payload)?;
+                to_json_value(&api.update_project_execution_config(ctx, req)?)
+            }
+            IpcOperation::ListSourceApprovals => {
+                let p: OptionalProjectMissionParams = decode_domain_params(payload)?;
+                to_json_value(&api.list_source_approvals(
+                    ctx,
+                    p.project_id.as_ref(),
+                    p.mission_id.as_ref(),
+                )?)
+            }
+            IpcOperation::GetSourceApproval => {
+                let p: ApprovalIdStrParams = decode_domain_params(payload)?;
+                to_json_value(&api.get_source_approval(ctx, &p.approval_id)?)
+            }
+            IpcOperation::ApproveSourceOperation => {
+                let req: ApproveSourceOperationInput = decode_domain_params(payload)?;
+                to_json_value(&api.approve_source_operation(ctx, req)?)
+            }
+            IpcOperation::DenySourceOperation => {
+                let req: DenySourceOperationInput = decode_domain_params(payload)?;
+                to_json_value(&api.deny_source_operation(ctx, req)?)
+            }
+            IpcOperation::ListSequentialTaskRuns => {
+                let p: OptionalMissionTaskParams = decode_domain_params(payload)?;
+                to_json_value(&api.list_sequential_task_runs(
+                    ctx,
+                    p.mission_id.as_ref(),
+                    p.task_id.as_ref(),
+                )?)
+            }
+            IpcOperation::GetSequentialTaskRun => {
+                let p: SequentialExecIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.get_sequential_task_run(ctx, &p.exec_id)?)
+            }
+            IpcOperation::ListProcessExecutions => {
+                let p: OptionalProjectMissionTaskParams = decode_domain_params(payload)?;
+                to_json_value(&api.list_process_executions(
+                    ctx,
+                    p.project_id.as_ref(),
+                    p.mission_id.as_ref(),
+                    p.task_id.as_ref(),
+                )?)
+            }
+            IpcOperation::GetProcessExecution => {
+                let p: ProcessExecutionIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.get_process_execution(ctx, &p.proc_id)?)
+            }
+            IpcOperation::GitInspectRepo => {
+                let p: ProjectIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.git_inspect_repo(ctx, &p.project_id)?)
+            }
+            IpcOperation::GitStatus => {
+                let p: ProjectIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.git_status(ctx, &p.project_id)?)
+            }
+            IpcOperation::GitDiff => {
+                let p: GitDiffParams = decode_domain_params(payload)?;
+                to_json_value(&api.git_diff(ctx, &p.project_id, p.staged, p.files)?)
+            }
+            IpcOperation::GitStageFiles => {
+                let req: GitStageFilesInput = decode_domain_params(payload)?;
+                to_json_value(&api.git_stage_files(ctx, req)?)
+            }
+            IpcOperation::RequestGitCommitApproval => {
+                let req: RequestGitCommitApprovalInput = decode_domain_params(payload)?;
+                to_json_value(&api.request_git_commit_approval(ctx, req)?)
+            }
+            IpcOperation::ExecuteApprovedGitCommit => {
+                let req: ExecuteApprovedGitCommitInput = decode_domain_params(payload)?;
+                to_json_value(&api.execute_approved_git_commit(ctx, req)?)
+            }
+            IpcOperation::ListGitCommits => {
+                let p: ProjectIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.list_git_commits(ctx, &p.project_id)?)
+            }
+            IpcOperation::StartAsyncJob => {
+                let req: StartAsyncJobInput = decode_domain_params(payload)?;
+                to_json_value(&api.start_async_job(ctx, req)?)
+            }
+            IpcOperation::GetAsyncJob => {
+                let p: AsyncJobIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.get_async_job(ctx, &p.job_id)?)
+            }
+            IpcOperation::ListAsyncJobs => {
+                let p: OptionalMissionIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.list_async_jobs(ctx, p.mission_id.as_ref())?)
+            }
+            IpcOperation::ReadAsyncJobOutput => {
+                let p: AsyncJobIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.read_async_job_output(ctx, &p.job_id)?)
+            }
+            IpcOperation::CancelAsyncJob => {
+                let p: AsyncJobIdParams = decode_domain_params(payload)?;
+                to_json_value(&api.cancel_async_job(ctx, &p.job_id)?)
             }
             IpcOperation::EnginePing
             | IpcOperation::EngineStatus

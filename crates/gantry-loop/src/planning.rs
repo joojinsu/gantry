@@ -131,27 +131,25 @@ pub fn build_and_validate_mission_plan(
                 ),
             });
         }
-        if task
+        let has_graph_ref = task
             .graph_ref
             .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-            || task
-                .graph_digest
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-        {
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_graph_digest = task
+            .graph_digest
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_graph_ref && !has_graph_digest {
             diagnostics.push(HarnessDiagnostic {
-                code: "TASK_GRAPH_NOT_BOUND".to_string(),
+                code: "TASK_GRAPH_DIGEST_MISSING".to_string(),
                 severity: DiagnosticSeverity::Error,
-                path: None,
+                path: task.graph_ref.clone(),
                 line: None,
                 column: None,
                 message: format!(
-                    "Task '{}' (#{} {}) does not have a validated pinned Graph binding",
+                    "Task '{}' (#{} {}) specifies a Graph path without a pinned definition digest",
                     task.task_id, task.seq_no, task.title
                 ),
             });

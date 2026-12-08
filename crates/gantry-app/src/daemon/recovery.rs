@@ -61,6 +61,10 @@ impl StartupRecoveryCoordinator {
         }
 
         let sys_ctx = RequestContext::for_system_recovery(format!("daemon:{instance_id}"));
+        let recovery_ts = UtcTimestamp::now().to_rfc3339_utc();
+        if storage.has_v5_mvp_schema() {
+            let _ = storage.mark_inflight_mvp_rows_interrupted(&recovery_ts)?;
+        }
 
         let harness_recovery = api.inspect_harness_recovery(&sys_ctx, None)?;
         let mut harness_recovered_change_ids = Vec::new();

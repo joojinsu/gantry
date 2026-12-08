@@ -8,8 +8,9 @@ mod e2e_win {
     use gantry_app::{CreateMissionInput, MissionSummary, ProjectRecord, RegisterProjectRequest};
     use gantry_domain::{CorrelationId, PlanOrigin, ProjectId};
     use gantry_ipc::{
-        ExcludedAsyncJobOperation, IpcActorContext, IpcClientError, IpcClientKind,
-        IpcDispatchPhase, IpcErrorCode, IpcOperation, IpcShutdownMode, LocalIpcClient,
+        DaemonPlatformClient, ExcludedAsyncJobOperation, IpcActorContext, IpcClientError,
+        IpcClientKind, IpcDispatchPhase, IpcErrorCode, IpcOperation, IpcShutdownMode,
+        LocalIpcClient,
     };
     use tempfile::TempDir;
 
@@ -179,5 +180,132 @@ mod e2e_win {
             ".runtime.json must be removed on clean stop"
         );
         assert!(!token_path.exists(), ".token must be removed on clean stop");
+    }
+
+    #[test]
+    fn windows_daemon_multiprocess_async_jobs_cancel_and_restart_recovery_e2e() {
+        use gantry_app::{
+            PlatformApi, RequestContext, StartAsyncJobInput, UpdateProjectExecutionConfigInput,
+        };
+        use gantry_domain::AsyncJobStatus;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let db_path = tmp.path().join("mvp_async.db");
+        let proj_root = tmp.path().join("async_repo");
+        std::fs::create_dir_all(&proj_root).expect("mkdir");
+
+        // Ensure DaemonPlatformClient auto-spawn can find the compiled daemon binary.
+        let daemon_bin = env!("CARGO_BIN_EXE_gantry-daemon");
+        let prev_env = std::env::var_os("GANTRY_DAEMON_BIN");
+        std::env::set_var("GANTRY_DAEMON_BIN", daemon_bin);
+
+        let client = DaemonPlatformClient::new(
+            Some(db_path.clone()),
+            None,
+            IpcClientKind::Cli,
+            "e2e-mvp-client",
+        )
+        .expect("new client");
+        let ctx = RequestContext::for_cli("e2e-mvp-client");
+
+        // Auto-spawn via engine_start + register + onboard + configure long sleep test cmd
+        let snap = client.engine_start().expect("engine_start auto-spawn");
+        assert!(snap.pid > 0);
+
+        let proj = client
+            .register_project(
+                &ctx,
+                RegisterProjectRequest {
+                    name: "Async Repo".into(),
+                    root_path: proj_root.to_str().unwrap().into(),
+                    adapter_profile: "generic".into(),
+                    description: "IPC async job E2E".into(),
+                },
+            )
+            .expect("register");
+        let onboard = client
+            .onboard_project_harness(&ctx, &proj.project_id)
+            .expect("onboard");
+        assert!(onboard.baseline_snapshot_id.is_some());
+
+        client
+            .update_project_execution_config(
+                &ctx,
+                UpdateProjectExecutionConfigInput {
+                    project_id: proj.project_id.clone(),
+                    agent_executable: None,
+                    agent_args: None,
+                    agent_timeout_secs: None,
+                    test_executable: Some("powershell".into()),
+                    test_args: Some(vec![
+                        "-NoProfile".into(),
+                        "-Command".into(),
+                        "Write-Output 'job_started'; Start-Sleep -Seconds 20".into(),
+                    ]),
+                    test_timeout_secs: Some(30),
+                    allow_self_approval: None,
+                },
+            )
+            .expect("update config");
+
+        let started = client
+            .start_async_job(
+                &ctx,
+                StartAsyncJobInput {
+                    project_id: Some(proj.project_id.clone()),
+                    mission_id: None,
+                    task_id: None,
+                    operation: "run_test_command".into(),
+                    params_json: serde_json::json!({ "project_id": proj.project_id }),
+                },
+            )
+            .expect("start_async_job");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_output = false;
+        while Instant::now() < wait_deadline {
+            let view = client
+                .read_async_job_output(&ctx, &started.job_id)
+                .expect("read_async_job_output");
+            if view.output_tail.contains("job_started") {
+                saw_output = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(saw_output, "expected live job_started output chunk");
+
+        let _ = client
+            .cancel_async_job(&ctx, &started.job_id)
+            .expect("cancel_async_job");
+
+        let cancel_deadline = Instant::now() + Duration::from_secs(10);
+        let final_job = loop {
+            let j = client
+                .get_async_job(&ctx, &started.job_id)
+                .expect("get_async_job");
+            if j.status.is_terminal() {
+                break j;
+            }
+            assert!(
+                Instant::now() < cancel_deadline,
+                "cancelled async job did not terminate in time"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(final_job.status, AsyncJobStatus::Cancelled);
+
+        // Shut down cleanly before TempDir drop
+        let ack = client
+            .engine_shutdown(IpcShutdownMode::Drain { timeout_secs: 5 })
+            .expect("shutdown")
+            .expect("ack");
+        assert!(ack.accepted);
+
+        if let Some(v) = prev_env {
+            std::env::set_var("GANTRY_DAEMON_BIN", v);
+        } else {
+            std::env::remove_var("GANTRY_DAEMON_BIN");
+        }
     }
 }

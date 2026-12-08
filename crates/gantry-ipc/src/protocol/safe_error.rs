@@ -79,21 +79,34 @@ pub enum IpcErrorCode {
     ArtifactSizeLimit,
     ExplicitGateRequired,
     ForbiddenPath,
+    GitAbsolutePathForbidden,
+    GitExplicitPathRequired,
+    GitInternalPathForbidden,
+    GitPathEscapeForbidden,
+    GitPushDisabled,
+    GitRootEscapeForbidden,
+    GitRootSymlinkForbidden,
+    GitStageForbiddenPath,
+    GitSymlinkEscapeForbidden,
     GraphPathScope,
     InternalStorageBoundary,
     InvalidRootPath,
+    NotGitRepository,
     NoUnsafeFs,
     OsMutexAccessDenied,
     PathTraversal,
     PolicyForbidden,
     PreApplyPolicyCheck,
+    ProcessCwdSymlinkForbidden,
     ProjectArchived,
+    ProjectNotOnboarded,
     ProjectRootUnavailable,
     RetryNotSafeOrBudgetExhausted,
     RootSymlinkForbidden,
     ScanArtifactLimit,
     ScanDepthExceeded,
     ScanEntryLimit,
+    SelfOrSystemApprovalForbidden,
     SnapshotProjectMismatch,
     SymlinkReparseEscape,
     UncRootForbidden,
@@ -102,10 +115,17 @@ pub enum IpcErrorCode {
     // Conflict allowlist
     ActiveAttemptAlreadyExists,
     ActiveAttemptExists,
+    AgentAlreadyActive,
     ApplyAlreadyStarted,
+    ApprovalDigestMismatch,
+    ApprovalDriftDetected,
     ApprovalHashMismatch,
     ApprovalNotPending,
     ApprovalPreImageMismatch,
+    SourceApprovalNotPending,
+    StagedDiffDriftDetected,
+    StagedFilesDriftDetected,
+    StagedFilesMismatch,
     BackupSourceMissing,
     ChangeNotPendingApproval,
     CreateTargetExists,
@@ -122,6 +142,7 @@ pub enum IpcErrorCode {
     IdempotencyKeyReusedWithDifferentRequest,
     IdempotencyReplayUnavailable,
     InvalidChangeState,
+    InvalidGantryEntry,
     LockConflict,
     LockExpired,
     LockLost,
@@ -199,31 +220,51 @@ impl IpcErrorCode {
             Self::ArtifactSizeLimit => "ARTIFACT_SIZE_LIMIT",
             Self::ExplicitGateRequired => "EXPLICIT_GATE_REQUIRED",
             Self::ForbiddenPath => "FORBIDDEN_PATH",
+            Self::GitAbsolutePathForbidden => "GIT_ABSOLUTE_PATH_FORBIDDEN",
+            Self::GitExplicitPathRequired => "GIT_EXPLICIT_PATH_REQUIRED",
+            Self::GitInternalPathForbidden => "GIT_INTERNAL_PATH_FORBIDDEN",
+            Self::GitPathEscapeForbidden => "GIT_PATH_ESCAPE_FORBIDDEN",
+            Self::GitPushDisabled => "GIT_PUSH_DISABLED",
+            Self::GitRootEscapeForbidden => "GIT_ROOT_ESCAPE_FORBIDDEN",
+            Self::GitRootSymlinkForbidden => "GIT_ROOT_SYMLINK_FORBIDDEN",
+            Self::GitStageForbiddenPath => "GIT_STAGE_FORBIDDEN_PATH",
+            Self::GitSymlinkEscapeForbidden => "GIT_SYMLINK_ESCAPE_FORBIDDEN",
             Self::GraphPathScope => "GRAPH_PATH_SCOPE",
             Self::InternalStorageBoundary => "INTERNAL_STORAGE_BOUNDARY",
             Self::InvalidRootPath => "INVALID_ROOT_PATH",
+            Self::NotGitRepository => "NOT_GIT_REPOSITORY",
             Self::NoUnsafeFs => "NO_UNSAFE_FS",
             Self::OsMutexAccessDenied => "OS_MUTEX_ACCESS_DENIED",
             Self::PathTraversal => "PATH_TRAVERSAL",
             Self::PolicyForbidden => "POLICY_FORBIDDEN",
             Self::PreApplyPolicyCheck => "PRE_APPLY_POLICY_CHECK",
+            Self::ProcessCwdSymlinkForbidden => "PROCESS_CWD_SYMLINK_FORBIDDEN",
             Self::ProjectArchived => "PROJECT_ARCHIVED",
+            Self::ProjectNotOnboarded => "PROJECT_NOT_ONBOARDED",
             Self::ProjectRootUnavailable => "PROJECT_ROOT_UNAVAILABLE",
             Self::RetryNotSafeOrBudgetExhausted => "RETRY_NOT_SAFE_OR_BUDGET_EXHAUSTED",
             Self::RootSymlinkForbidden => "ROOT_SYMLINK_FORBIDDEN",
             Self::ScanArtifactLimit => "SCAN_ARTIFACT_LIMIT",
             Self::ScanDepthExceeded => "SCAN_DEPTH_EXCEEDED",
             Self::ScanEntryLimit => "SCAN_ENTRY_LIMIT",
+            Self::SelfOrSystemApprovalForbidden => "SELF_OR_SYSTEM_APPROVAL_FORBIDDEN",
             Self::SnapshotProjectMismatch => "SNAPSHOT_PROJECT_MISMATCH",
             Self::SymlinkReparseEscape => "SYMLINK_REPARSE_ESCAPE",
             Self::UncRootForbidden => "UNC_ROOT_FORBIDDEN",
             Self::UnspecifiedPolicyViolation => "UNSPECIFIED_POLICY_VIOLATION",
             Self::ActiveAttemptAlreadyExists => "ACTIVE_ATTEMPT_ALREADY_EXISTS",
             Self::ActiveAttemptExists => "ACTIVE_ATTEMPT_EXISTS",
+            Self::AgentAlreadyActive => "AGENT_ALREADY_ACTIVE",
             Self::ApplyAlreadyStarted => "APPLY_ALREADY_STARTED",
+            Self::ApprovalDigestMismatch => "APPROVAL_DIGEST_MISMATCH",
+            Self::ApprovalDriftDetected => "APPROVAL_DRIFT_DETECTED",
             Self::ApprovalHashMismatch => "APPROVAL_HASH_MISMATCH",
             Self::ApprovalNotPending => "APPROVAL_NOT_PENDING",
             Self::ApprovalPreImageMismatch => "APPROVAL_PRE_IMAGE_MISMATCH",
+            Self::SourceApprovalNotPending => "SOURCE_APPROVAL_NOT_PENDING",
+            Self::StagedDiffDriftDetected => "STAGED_DIFF_DRIFT_DETECTED",
+            Self::StagedFilesDriftDetected => "STAGED_FILES_DRIFT_DETECTED",
+            Self::StagedFilesMismatch => "STAGED_FILES_MISMATCH",
             Self::BackupSourceMissing => "BACKUP_SOURCE_MISSING",
             Self::ChangeNotPendingApproval => "CHANGE_NOT_PENDING_APPROVAL",
             Self::CreateTargetExists => "CREATE_TARGET_EXISTS",
@@ -242,6 +283,7 @@ impl IpcErrorCode {
             }
             Self::IdempotencyReplayUnavailable => "IDEMPOTENCY_REPLAY_UNAVAILABLE",
             Self::InvalidChangeState => "INVALID_CHANGE_STATE",
+            Self::InvalidGantryEntry => "INVALID_GANTRY_ENTRY",
             Self::LockConflict => "LOCK_CONFLICT",
             Self::LockExpired => "LOCK_EXPIRED",
             Self::LockLost => "LOCK_LOST",
@@ -297,6 +339,11 @@ pub enum IpcSafeEntityKind {
     Mission,
     Task,
     GraphRun,
+    SequentialTaskRun,
+    ProcessExecution,
+    AsyncJob,
+    GitCommitRecord,
+    SourceApproval,
 
     // Path / user-defined / unknown entities (opaque_id MUST always be suppressed)
     GraphDefinition,
@@ -317,6 +364,11 @@ impl IpcSafeEntityKind {
             Self::Mission => Some("msn"),
             Self::Task => Some("tsk"),
             Self::GraphRun => Some("run"),
+            Self::SequentialTaskRun => Some("seq"),
+            Self::ProcessExecution => Some("prc"),
+            Self::AsyncJob => Some("job"),
+            Self::GitCommitRecord => Some("gcm"),
+            Self::SourceApproval => Some("sap"),
             Self::GraphDefinition
             | Self::HarnessArtifact
             | Self::HarnessFileOnDisk
@@ -335,6 +387,11 @@ impl IpcSafeEntityKind {
             Self::Mission => "Mission",
             Self::Task => "Task",
             Self::GraphRun => "GraphRun",
+            Self::SequentialTaskRun => "SequentialTaskRun",
+            Self::ProcessExecution => "ProcessExecution",
+            Self::AsyncJob => "AsyncJob",
+            Self::GitCommitRecord => "GitCommitRecord",
+            Self::SourceApproval => "SourceApproval",
             Self::GraphDefinition => "GraphDefinition",
             Self::HarnessArtifact => "HarnessArtifact",
             Self::HarnessFileOnDisk => "HarnessFileOnDisk",
@@ -353,6 +410,11 @@ impl IpcSafeEntityKind {
             "Mission" => Self::Mission,
             "Task" => Self::Task,
             "GraphRun" => Self::GraphRun,
+            "SequentialTaskRun" => Self::SequentialTaskRun,
+            "ProcessExecution" => Self::ProcessExecution,
+            "AsyncJob" => Self::AsyncJob,
+            "GitCommitRecord" => Self::GitCommitRecord,
+            "SourceApproval" => Self::SourceApproval,
             "GraphDefinition" => Self::GraphDefinition,
             "HarnessArtifact" => Self::HarnessArtifact,
             "HarnessFileOnDisk" => Self::HarnessFileOnDisk,
@@ -944,21 +1006,36 @@ fn map_policy_rule(rule: &str) -> IpcErrorCode {
         "ARTIFACT_SIZE_LIMIT" => IpcErrorCode::ArtifactSizeLimit,
         "EXPLICIT_GATE_REQUIRED" => IpcErrorCode::ExplicitGateRequired,
         "FORBIDDEN_PATH" => IpcErrorCode::ForbiddenPath,
+        "GIT_ABSOLUTE_PATH_FORBIDDEN" => IpcErrorCode::GitAbsolutePathForbidden,
+        "GIT_EXPLICIT_PATH_REQUIRED" => IpcErrorCode::GitExplicitPathRequired,
+        "GIT_INTERNAL_PATH_FORBIDDEN" => IpcErrorCode::GitInternalPathForbidden,
+        "GIT_PATH_ESCAPE_FORBIDDEN" => IpcErrorCode::GitPathEscapeForbidden,
+        "GIT_PUSH_DISABLED" => IpcErrorCode::GitPushDisabled,
+        "GIT_ROOT_ESCAPE_FORBIDDEN" => IpcErrorCode::GitRootEscapeForbidden,
+        "GIT_ROOT_SYMLINK_FORBIDDEN" => IpcErrorCode::GitRootSymlinkForbidden,
+        "GIT_STAGE_FORBIDDEN_PATH" => IpcErrorCode::GitStageForbiddenPath,
+        "GIT_SYMLINK_ESCAPE_FORBIDDEN" => IpcErrorCode::GitSymlinkEscapeForbidden,
         "GRAPH_PATH_SCOPE" => IpcErrorCode::GraphPathScope,
         "INTERNAL_STORAGE_BOUNDARY" => IpcErrorCode::InternalStorageBoundary,
         "INVALID_ROOT_PATH" => IpcErrorCode::InvalidRootPath,
+        "NOT_GIT_REPO" | "NOT_GIT_REPOSITORY" | "GIT_NOT_A_REPOSITORY" => {
+            IpcErrorCode::NotGitRepository
+        }
         "NO_UNSAFE_FS" => IpcErrorCode::NoUnsafeFs,
         "OS_MUTEX_ACCESS_DENIED" => IpcErrorCode::OsMutexAccessDenied,
         "PATH_TRAVERSAL" => IpcErrorCode::PathTraversal,
         "POLICY_FORBIDDEN" => IpcErrorCode::PolicyForbidden,
         "PRE_APPLY_POLICY_CHECK" => IpcErrorCode::PreApplyPolicyCheck,
+        "PROCESS_CWD_SYMLINK_FORBIDDEN" => IpcErrorCode::ProcessCwdSymlinkForbidden,
         "PROJECT_ARCHIVED" => IpcErrorCode::ProjectArchived,
+        "PROJECT_NOT_ONBOARDED" => IpcErrorCode::ProjectNotOnboarded,
         "PROJECT_ROOT_UNAVAILABLE" => IpcErrorCode::ProjectRootUnavailable,
         "RETRY_NOT_SAFE_OR_BUDGET_EXHAUSTED" => IpcErrorCode::RetryNotSafeOrBudgetExhausted,
         "ROOT_SYMLINK_FORBIDDEN" => IpcErrorCode::RootSymlinkForbidden,
         "SCAN_ARTIFACT_LIMIT" => IpcErrorCode::ScanArtifactLimit,
         "SCAN_DEPTH_EXCEEDED" => IpcErrorCode::ScanDepthExceeded,
         "SCAN_ENTRY_LIMIT" => IpcErrorCode::ScanEntryLimit,
+        "SELF_OR_SYSTEM_APPROVAL_FORBIDDEN" => IpcErrorCode::SelfOrSystemApprovalForbidden,
         "SNAPSHOT_PROJECT_MISMATCH" => IpcErrorCode::SnapshotProjectMismatch,
         "SYMLINK_REPARSE_ESCAPE" => IpcErrorCode::SymlinkReparseEscape,
         "UNC_ROOT_FORBIDDEN" => IpcErrorCode::UncRootForbidden,
@@ -970,10 +1047,17 @@ fn map_conflict_kind(kind: &str) -> IpcErrorCode {
     match kind {
         "ACTIVE_ATTEMPT_ALREADY_EXISTS" => IpcErrorCode::ActiveAttemptAlreadyExists,
         "ACTIVE_ATTEMPT_EXISTS" => IpcErrorCode::ActiveAttemptExists,
+        "AGENT_ALREADY_ACTIVE" => IpcErrorCode::AgentAlreadyActive,
         "APPLY_ALREADY_STARTED" => IpcErrorCode::ApplyAlreadyStarted,
+        "APPROVAL_DIGEST_MISMATCH" => IpcErrorCode::ApprovalDigestMismatch,
+        "APPROVAL_DRIFT_DETECTED" => IpcErrorCode::ApprovalDriftDetected,
         "APPROVAL_HASH_MISMATCH" => IpcErrorCode::ApprovalHashMismatch,
         "APPROVAL_NOT_PENDING" => IpcErrorCode::ApprovalNotPending,
         "APPROVAL_PRE_IMAGE_MISMATCH" => IpcErrorCode::ApprovalPreImageMismatch,
+        "SOURCE_APPROVAL_NOT_PENDING" => IpcErrorCode::SourceApprovalNotPending,
+        "STAGED_DIFF_DRIFT_DETECTED" => IpcErrorCode::StagedDiffDriftDetected,
+        "STAGED_FILES_DRIFT_DETECTED" => IpcErrorCode::StagedFilesDriftDetected,
+        "STAGED_FILES_MISMATCH" => IpcErrorCode::StagedFilesMismatch,
         "BACKUP_SOURCE_MISSING" => IpcErrorCode::BackupSourceMissing,
         "CHANGE_NOT_PENDING_APPROVAL" => IpcErrorCode::ChangeNotPendingApproval,
         "CREATE_TARGET_EXISTS" => IpcErrorCode::CreateTargetExists,
@@ -992,6 +1076,7 @@ fn map_conflict_kind(kind: &str) -> IpcErrorCode {
         }
         "IDEMPOTENCY_REPLAY_UNAVAILABLE" => IpcErrorCode::IdempotencyReplayUnavailable,
         "INVALID_CHANGE_STATE" => IpcErrorCode::InvalidChangeState,
+        "INVALID_GANTRY_ENTRY" => IpcErrorCode::InvalidGantryEntry,
         "LOCK_CONFLICT" => IpcErrorCode::LockConflict,
         "LOCK_EXPIRED" => IpcErrorCode::LockExpired,
         "LOCK_LOST" => IpcErrorCode::LockLost,
@@ -1053,11 +1138,19 @@ fn map_filesystem_operation(op: &str) -> IpcErrorCode {
         | "read_internal_file"
         | "canonicalize"
         | "canonicalize_db_ancestor"
+        | "canonicalize_git_root"
+        | "canonicalize_process_working_dir"
         | "canonicalize_root"
+        | "check_bootstrap_harness"
+        | "git_diff"
+        | "git_path_metadata"
+        | "git_root_metadata"
+        | "git_status"
         | "inspect_db_ancestor"
         | "inspect_db_prefix"
         | "inspect_harness_dir"
         | "inspect_path"
+        | "process_working_dir_metadata"
         | "symlink_metadata"
         | "strip_prefix"
         | "verify_runtime_dir_type"
@@ -1070,6 +1163,11 @@ fn map_filesystem_operation(op: &str) -> IpcErrorCode {
         | "create_dest_dir"
         | "create_parent_dir"
         | "create_runtime_dir"
+        | "git_add_explicit"
+        | "git_commit"
+        | "git_stage_reset"
+        | "spawn_process"
+        | "write_bootstrap_harness"
         | "write_and_sync"
         | "delete_file"
         | "posix_rename"

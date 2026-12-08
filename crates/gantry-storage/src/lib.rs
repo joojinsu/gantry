@@ -2,6 +2,7 @@ pub mod config;
 pub mod graph_repository;
 pub mod loop_repository;
 pub mod migrations;
+pub mod mvp_repository;
 pub mod repository;
 pub mod sqlite;
 

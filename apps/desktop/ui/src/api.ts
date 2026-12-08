@@ -4,13 +4,20 @@ import type {
   ApplyStatusSummary,
   ApprovalMode,
   ApprovalRequestRecord,
+  AsyncJobOutputView,
+  AsyncJobRecord,
   AuditEventRecord,
   ChangeOperationKind,
   ChangeOrigin,
   ChangePlanDiff,
   ChangeRequestDetail,
   ChangeRequestSummary,
+  EngineStatusSnapshot,
   EventPollResult,
+  GitCommitRecord,
+  GitDiffReport,
+  GitRepoInfo,
+  GitStatusReport,
   GraphDefinitionDetail,
   GraphDefinitionSummary,
   GraphRecoveryInspection,
@@ -19,6 +26,7 @@ import type {
   GraphValidationResult,
   HarnessArtifactDetail,
   HarnessArtifactSummary,
+  HarnessOnboardingReport,
   HarnessOverview,
   HarnessScanResult,
   HarnessSnapshotSummary,
@@ -32,11 +40,15 @@ import type {
   MissionSummary,
   PlanOrigin,
   PlatformInfo,
+  ProcessExecutionRecord,
+  ProjectExecutionConfig,
   ProjectRecord,
   ProviderProfileRecord,
   ProviderValidationResult,
   RecoveryInspection,
   RetrySafetyInspection,
+  SequentialTaskRunRecord,
+  SourceApprovalRecord,
   StorageStatus,
   TaskAttemptRecord,
   TaskRecord,
@@ -200,6 +212,65 @@ export interface GantryApiClient {
   getLoopStatus?(missionId: string): Promise<LoopStatusSummary>;
   listLoopEvaluations?(missionId: string): Promise<LoopEvaluationRecord[]>;
   inspectRetrySafety?(taskId: string): Promise<RetrySafetyInspection>;
+  // Personal MVP: Onboarding, Config, Source Approvals, Sequential Runs, Processes, Git, Async Jobs, Engine
+  onboardProjectHarness?(projectId: string): Promise<HarnessOnboardingReport>;
+  selectActiveProject?(projectId: string): Promise<ProjectExecutionConfig>;
+  getActiveProject?(): Promise<ProjectRecord | null>;
+  getProjectExecutionConfig?(projectId: string): Promise<ProjectExecutionConfig>;
+  updateProjectExecutionConfig?(req: {
+    project_id: string;
+    agent_executable?: string | null;
+    agent_args?: string[] | null;
+    agent_timeout_secs?: number | null;
+    test_executable?: string | null;
+    test_args?: string[] | null;
+    test_timeout_secs?: number | null;
+    allow_self_approval?: boolean | null;
+  }): Promise<ProjectExecutionConfig>;
+  listSourceApprovals?(projectId?: string, missionId?: string): Promise<SourceApprovalRecord[]>;
+  approveSourceOperation?(req: {
+    approval_id: string;
+    expected_digest: string;
+    rationale: string;
+  }): Promise<SourceApprovalRecord>;
+  denySourceOperation?(req: {
+    approval_id: string;
+    rationale: string;
+  }): Promise<SourceApprovalRecord>;
+  listSequentialTaskRuns?(
+    missionId?: string,
+    taskId?: string,
+  ): Promise<SequentialTaskRunRecord[]>;
+  listProcessExecutions?(
+    projectId?: string,
+    missionId?: string,
+    taskId?: string,
+  ): Promise<ProcessExecutionRecord[]>;
+  gitInspectRepo?(projectId: string): Promise<GitRepoInfo>;
+  gitStatus?(projectId: string): Promise<GitStatusReport>;
+  gitDiff?(projectId: string, staged?: boolean, files?: string[]): Promise<GitDiffReport>;
+  gitStageFiles?(req: {
+    project_id: string;
+    files: string[];
+  }): Promise<[GitStatusReport, GitDiffReport]>;
+  requestGitCommitApproval?(req: {
+    project_id: string;
+    mission_id?: string | null;
+    task_id?: string | null;
+    exec_id?: string | null;
+    selected_files: string[];
+    commit_message: string;
+  }): Promise<SourceApprovalRecord>;
+  executeApprovedGitCommit?(req: {
+    project_id: string;
+    approval_id: string;
+    commit_message: string;
+  }): Promise<GitCommitRecord>;
+  listGitCommits?(projectId: string): Promise<GitCommitRecord[]>;
+  listAsyncJobs?(missionId?: string): Promise<AsyncJobRecord[]>;
+  readAsyncJobOutput?(jobId: string): Promise<AsyncJobOutputView>;
+  cancelAsyncJob?(jobId: string): Promise<AsyncJobRecord>;
+  engineStatus?(): Promise<EngineStatusSnapshot | null>;
   subscribeEvents(onEvent: (eventType: string) => void): Promise<() => void>;
 }
 
@@ -311,6 +382,55 @@ export const tauriApiClient: GantryApiClient = {
   listLoopEvaluations: (missionId) =>
     invoke<LoopEvaluationRecord[]>('list_loop_evaluations', { missionId }),
   inspectRetrySafety: (taskId) => invoke<RetrySafetyInspection>('inspect_retry_safety', { taskId }),
+  onboardProjectHarness: (projectId) =>
+    invoke<HarnessOnboardingReport>('onboard_project_harness', { projectId }),
+  selectActiveProject: (projectId) =>
+    invoke<ProjectExecutionConfig>('select_active_project', { projectId }),
+  getActiveProject: () => invoke<ProjectRecord | null>('get_active_project'),
+  getProjectExecutionConfig: (projectId) =>
+    invoke<ProjectExecutionConfig>('get_project_execution_config', { projectId }),
+  updateProjectExecutionConfig: (request) =>
+    invoke<ProjectExecutionConfig>('update_project_execution_config', { request }),
+  listSourceApprovals: (projectId, missionId) =>
+    invoke<SourceApprovalRecord[]>('list_source_approvals', {
+      projectId: projectId ?? null,
+      missionId: missionId ?? null,
+    }),
+  approveSourceOperation: (request) =>
+    invoke<SourceApprovalRecord>('approve_source_operation', { request }),
+  denySourceOperation: (request) =>
+    invoke<SourceApprovalRecord>('deny_source_operation', { request }),
+  listSequentialTaskRuns: (missionId, taskId) =>
+    invoke<SequentialTaskRunRecord[]>('list_sequential_task_runs', {
+      missionId: missionId ?? null,
+      taskId: taskId ?? null,
+    }),
+  listProcessExecutions: (projectId, missionId, taskId) =>
+    invoke<ProcessExecutionRecord[]>('list_process_executions', {
+      projectId: projectId ?? null,
+      missionId: missionId ?? null,
+      taskId: taskId ?? null,
+    }),
+  gitInspectRepo: (projectId) => invoke<GitRepoInfo>('git_inspect_repo', { projectId }),
+  gitStatus: (projectId) => invoke<GitStatusReport>('git_status', { projectId }),
+  gitDiff: (projectId, staged, files) =>
+    invoke<GitDiffReport>('git_diff', {
+      projectId,
+      staged: staged ?? false,
+      files: files ?? [],
+    }),
+  gitStageFiles: (request) =>
+    invoke<[GitStatusReport, GitDiffReport]>('git_stage_files', { request }),
+  requestGitCommitApproval: (request) =>
+    invoke<SourceApprovalRecord>('request_git_commit_approval', { request }),
+  executeApprovedGitCommit: (request) =>
+    invoke<GitCommitRecord>('execute_approved_git_commit', { request }),
+  listGitCommits: (projectId) => invoke<GitCommitRecord[]>('list_git_commits', { projectId }),
+  listAsyncJobs: (missionId) =>
+    invoke<AsyncJobRecord[]>('list_async_jobs', { missionId: missionId ?? null }),
+  readAsyncJobOutput: (jobId) => invoke<AsyncJobOutputView>('read_async_job_output', { jobId }),
+  cancelAsyncJob: (jobId) => invoke<AsyncJobRecord>('cancel_async_job', { jobId }),
+  engineStatus: () => invoke<EngineStatusSnapshot | null>('engine_status'),
   subscribeEvents: async (onEvent) => {
     try {
       const unlisten = await listen<{ event_type: string }>('gantry://event', (ev) => {

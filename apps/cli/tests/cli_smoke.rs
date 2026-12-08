@@ -3,19 +3,52 @@ use std::process::Command;
 
 use gantry_app::{
     ApplyStatusSummary, ApprovalRequestRecord, ChangePlanDiff, ChangeRequestDetail,
-    ChangeRequestSummary, GraphRunDetail, GraphValidationResult, HarnessScanResult,
-    HarnessValidationResult, LoopEvaluationRecord, LoopStatusSummary, MissionDetail,
-    MissionPlanValidationResult, MissionSummary, PlatformInfo, ProjectRecord,
-    ProviderProfileRecord, ProviderValidationResult, RetrySafetyInspection, StorageStatus,
-    TaskAttemptRecord, TaskRecord, ToolRecord,
+    ChangeRequestSummary, GitCommitRecord, GitStatusReport, GraphRunDetail, GraphValidationResult,
+    HarnessOnboardingReport, HarnessScanResult, HarnessValidationResult, LoopEvaluationRecord,
+    LoopStatusSummary, MissionDetail, MissionPlanValidationResult, MissionSummary, PlatformInfo,
+    ProjectExecutionConfig, ProjectRecord, ProviderProfileRecord, ProviderValidationResult,
+    RetrySafetyInspection, SourceApprovalRecord, StorageStatus, TaskAttemptRecord, TaskRecord,
+    ToolRecord,
 };
 use tempfile::TempDir;
+
+struct DaemonShutdownGuard {
+    bin: &'static str,
+    db_str: String,
+}
+
+impl Drop for DaemonShutdownGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(self.bin)
+            .args(["--db", &self.db_str, "engine", "shutdown"])
+            .output();
+    }
+}
+
+fn run_git_cmd(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
 
 #[test]
 fn cli_version_platform_info_and_storage_status_work_with_temp_db() {
     let bin = env!("CARGO_BIN_EXE_gantry");
     let dir = TempDir::new().expect("temp dir");
     let db_path = dir.path().join("cli_smoke.db");
+    let db_str = db_path.to_str().expect("utf8 path").to_string();
+    let _guard = DaemonShutdownGuard {
+        bin,
+        db_str: db_str.clone(),
+    };
 
     // 1. gantry --version
     let ver = Command::new(bin)
@@ -78,7 +111,7 @@ fn cli_version_platform_info_and_storage_status_work_with_temp_db() {
     assert!(status.quick_check_ok);
     assert_eq!(status.canonical_tables_present, 20);
     assert!(status.missing_tables.is_empty());
-    assert_eq!(status.applied_migrations.len(), 4);
+    assert_eq!(status.applied_migrations.len(), 5);
 }
 
 #[test]
@@ -92,6 +125,10 @@ fn cli_end_to_end_project_harness_change_approval_apply_and_rollback() {
         .to_str()
         .expect("utf8")
         .to_string();
+    let _guard = DaemonShutdownGuard {
+        bin,
+        db_str: db_str.clone(),
+    };
     let proj_str = proj_dir.path().to_str().expect("utf8").to_string();
 
     fs::create_dir_all(proj_dir.path().join(".gantry/docs")).expect("mkdir");
@@ -208,6 +245,10 @@ fn cli_mission_03_graph_tool_and_provider_end_to_end_smoke() {
         .to_str()
         .expect("utf8")
         .to_string();
+    let _guard = DaemonShutdownGuard {
+        bin,
+        db_str: db_str.clone(),
+    };
     let proj_str = proj_dir.path().to_str().expect("utf8").to_string();
 
     fs::create_dir_all(proj_dir.path().join(".gantry/graphs")).expect("mkdir");
@@ -366,6 +407,10 @@ fn cli_mission_04_engineering_loop_end_to_end_smoke() {
         .to_str()
         .expect("utf8")
         .to_string();
+    let _guard = DaemonShutdownGuard {
+        bin,
+        db_str: db_str.clone(),
+    };
     let proj_str = proj_dir.path().to_str().expect("utf8").to_string();
 
     fs::create_dir_all(proj_dir.path().join(".gantry/graphs")).expect("mkdir");
@@ -497,4 +542,216 @@ fn cli_mission_04_engineering_loop_end_to_end_smoke() {
         serde_json::from_slice(&run_cli(&["loop", "retry-safety", task.task_id.as_str()]))
             .expect("retry safety");
     assert_eq!(rs.task_id, task.task_id);
+}
+
+#[test]
+fn cli_personal_mvp_sequential_onboarding_approval_git_and_engine_e2e() {
+    let bin = env!("CARGO_BIN_EXE_gantry");
+    let db_dir = TempDir::new().expect("db dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let db_str = db_dir
+        .path()
+        .join("mvp_cli.db")
+        .to_str()
+        .expect("utf8")
+        .to_string();
+    let _guard = DaemonShutdownGuard {
+        bin,
+        db_str: db_str.clone(),
+    };
+    let repo_str = repo_dir.path().to_str().expect("utf8").to_string();
+
+    // Plain Git repository without `.gantry/`
+    run_git_cmd(repo_dir.path(), &["init"]);
+    run_git_cmd(
+        repo_dir.path(),
+        &["config", "user.email", "cli@example.com"],
+    );
+    run_git_cmd(repo_dir.path(), &["config", "user.name", "CLI"]);
+    fs::write(repo_dir.path().join("notes.txt"), "base\n").expect("write");
+    run_git_cmd(repo_dir.path(), &["add", "notes.txt"]);
+    run_git_cmd(repo_dir.path(), &["commit", "-m", "initial"]);
+
+    let run_cli = |args: &[&str]| -> Vec<u8> {
+        let mut full = vec!["--db", &db_str, "--json"];
+        full.extend_from_slice(args);
+        let out = Command::new(bin).args(&full).output().expect("exec cli");
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    let proj: ProjectRecord = serde_json::from_slice(&run_cli(&[
+        "project",
+        "register",
+        &repo_str,
+        "--adapter",
+        "generic",
+    ]))
+    .expect("register");
+    let onboard: HarnessOnboardingReport =
+        serde_json::from_slice(&run_cli(&["project", "onboard", proj.project_id.as_str()]))
+            .expect("onboard");
+    assert!(onboard.baseline_snapshot_id.is_some());
+    assert!(repo_dir.path().join(".gantry/harness.toml").exists());
+
+    let sel: ProjectExecutionConfig =
+        serde_json::from_slice(&run_cli(&["project", "select", proj.project_id.as_str()]))
+            .expect("select");
+    assert!(sel.is_active_selected);
+    assert!(!sel.push_enabled);
+
+    let (exe, a_arg, t_arg) = if cfg!(windows) {
+        (
+            "cmd",
+            "echo cli_ok>> notes.txt & exit 0",
+            "findstr cli_ok notes.txt >nul",
+        )
+    } else {
+        ("sh", "echo cli_ok >> notes.txt", "grep -q cli_ok notes.txt")
+    };
+    let flag = if cfg!(windows) { "/C" } else { "-c" };
+    let _cfg: ProjectExecutionConfig = serde_json::from_slice(&run_cli(&[
+        "project",
+        "config-set",
+        proj.project_id.as_str(),
+        "--agent-exe",
+        exe,
+        "--agent-arg",
+        flag,
+        "--agent-arg",
+        a_arg,
+        "--replace-agent-args",
+        "--test-exe",
+        exe,
+        "--test-arg",
+        flag,
+        "--test-arg",
+        t_arg,
+        "--replace-test-args",
+    ]))
+    .expect("config-set");
+
+    // Push must fail closed via CLI job command
+    let push_fail = Command::new(bin)
+        .args(["--db", &db_str, "job", "start", "--operation", "git_push"])
+        .output()
+        .expect("run git_push check");
+    assert!(!push_fail.status.success());
+
+    // Graph-free Mission + Task + Start -> SourceApproval -> Approve -> Resume -> Completed
+    let msn: MissionSummary = serde_json::from_slice(&run_cli(&[
+        "mission",
+        "create",
+        proj.project_id.as_str(),
+        "--title",
+        "CLI Sequential MVP",
+    ]))
+    .expect("mission create");
+    let _tsk: TaskRecord = serde_json::from_slice(&run_cli(&[
+        "task",
+        "create",
+        msn.mission_id.as_str(),
+        "--title",
+        "Edit notes",
+    ]))
+    .expect("task create");
+    let _pv: MissionPlanValidationResult =
+        serde_json::from_slice(&run_cli(&["mission", "validate", msn.mission_id.as_str()]))
+            .expect("validate");
+    let started: MissionDetail =
+        serde_json::from_slice(&run_cli(&["mission", "start", msn.mission_id.as_str()]))
+            .expect("start");
+    assert_eq!(
+        started.mission.status,
+        gantry_domain::MissionStatus::Blocked
+    );
+    assert!(started.graph_runs.is_empty());
+
+    let approvals: Vec<SourceApprovalRecord> = serde_json::from_slice(&run_cli(&[
+        "source-approval",
+        "list",
+        "--project-id",
+        proj.project_id.as_str(),
+        "--mission-id",
+        msn.mission_id.as_str(),
+    ]))
+    .expect("list approvals");
+    assert_eq!(approvals.len(), 1);
+    let ap = &approvals[0];
+
+    let _approved: SourceApprovalRecord = serde_json::from_slice(&run_cli(&[
+        "source-approval",
+        "approve",
+        &ap.approval_id,
+        "--expected-digest",
+        &ap.diff_or_op_digest,
+    ]))
+    .expect("approve");
+
+    let resumed: MissionDetail =
+        serde_json::from_slice(&run_cli(&["mission", "resume", msn.mission_id.as_str()]))
+            .expect("resume");
+    assert_eq!(
+        resumed.mission.status,
+        gantry_domain::MissionStatus::Completed,
+        "resumed mission was not Completed; blocked_reason={:?}, last_error_code={:?}, last_error_message={:?}, tasks={:?}",
+        resumed.mission.blocked_reason,
+        resumed.mission.last_error_code,
+        resumed.mission.last_error_message,
+        resumed.tasks
+    );
+    assert!(resumed.graph_runs.is_empty());
+
+    // Git Status -> Explicit Stage -> Commit Approval -> Approve -> Local Commit
+    let gst: GitStatusReport =
+        serde_json::from_slice(&run_cli(&["git", "status", proj.project_id.as_str()]))
+            .expect("git status");
+    assert!(gst.repo.is_git_repo);
+
+    let _ = run_cli(&[
+        "git",
+        "stage",
+        proj.project_id.as_str(),
+        "--file",
+        "notes.txt",
+    ]);
+    let commit_ap: SourceApprovalRecord = serde_json::from_slice(&run_cli(&[
+        "git",
+        "commit-request",
+        proj.project_id.as_str(),
+        "--message",
+        "feat: cli sequential commit",
+        "--file",
+        "notes.txt",
+        "--mission-id",
+        msn.mission_id.as_str(),
+    ]))
+    .expect("commit-request");
+    let _cap_ok: SourceApprovalRecord = serde_json::from_slice(&run_cli(&[
+        "source-approval",
+        "approve",
+        &commit_ap.approval_id,
+        "--expected-digest",
+        &commit_ap.diff_or_op_digest,
+    ]))
+    .expect("approve commit");
+    let committed: GitCommitRecord = serde_json::from_slice(&run_cli(&[
+        "git",
+        "commit",
+        proj.project_id.as_str(),
+        "--approval-id",
+        &commit_ap.approval_id,
+        "--message",
+        "feat: cli sequential commit",
+    ]))
+    .expect("commit");
+    assert!(!committed.commit_sha.is_empty());
+
+    let eng = run_cli(&["engine", "status"]);
+    assert!(!eng.is_empty());
 }

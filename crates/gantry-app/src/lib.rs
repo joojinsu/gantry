@@ -6,7 +6,9 @@ pub mod graph_dto;
 pub mod graph_service;
 pub mod loop_dto;
 pub mod loop_service;
+pub mod mvp_dto;
 pub mod ports;
+pub mod sequential_service;
 pub mod service;
 
 pub use commands::{
@@ -65,17 +67,28 @@ pub use loop_dto::{
     RequestTaskRetryInput, RetrySafetyInspection, RunValidationReportRecord, TaskAttemptRecord,
     TaskRecord, UpdateMissionInput, UpdateTaskInput,
 };
+pub use mvp_dto::{
+    ApproveSourceOperationInput, AsyncJobOutputView, AsyncJobRecord, DenySourceOperationInput,
+    ExecuteApprovedGitCommitInput, GitCommitRecord, GitDiffReport, GitRepoInfo, GitStageFilesInput,
+    GitStatusEntry, GitStatusReport, HarnessOnboardingReport, ProcessExecutionRecord,
+    ProcessRunOutcome, ProcessRunSpec, ProjectExecutionConfig, RequestGitCommitApprovalInput,
+    RunProcessRequest, SequentialTaskRunRecord, SourceApprovalRecord, StartAsyncJobInput,
+    UpdateProjectExecutionConfigInput,
+};
 pub use ports::{
-    AppliedMigrationInfo, ApplyFaultHook, ApplyFaultPoint, BindTaskGraphRow, CanonicalProjectRoot,
-    CommitScanPayload, ExecutionLockInfo, FsApplyOperation, FsRollbackOperation, FsRollbackOutcome,
-    GraphFaultHook, GraphFaultPoint, GraphRunSnapshotRow, HarnessFsPort, IdempotencyCheckOutcome,
-    MissionStatePatch, NewApprovalRequestRow, NewAuditEventRow, NewChangeRequestRow,
-    NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow, NewGraphRunRow,
+    AppliedMigrationInfo, ApplyFaultHook, ApplyFaultPoint, AsyncJobPatch, BindTaskGraphRow,
+    CanonicalProjectRoot, CommitScanPayload, ExecutionLockInfo, FsApplyOperation,
+    FsRollbackOperation, FsRollbackOutcome, GitPort, GraphFaultHook, GraphFaultPoint,
+    GraphRunSnapshotRow, HarnessFsPort, IdempotencyCheckOutcome, MissionStatePatch,
+    NewApprovalRequestRow, NewAsyncJobRow, NewAuditEventRow, NewChangeRequestRow,
+    NewChangeValidationRow, NewCheckpointRow, NewEventStreamRow, NewGitCommitRow, NewGraphRunRow,
     NewLoopEvaluationRow, NewMissionRow, NewNodeApprovalRequestRow, NewNodeExecutionRow,
-    NewProjectRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow, NewToolInvocationRow,
-    NoopFaultHook, NoopGraphFaultHook, PlatformInfo, RenewedLockInfo, ReplacePlanPayload,
-    StoragePort, StorageStatus, TaskAttemptPatch, TaskStatePatch, VerifiedDeadOwnerProof,
-    SINGLETON_LOCK_KEY, SINGLETON_RELEASED_OWNER_PREFIX,
+    NewProcessExecutionRow, NewProjectRow, NewRunValidationReportRow, NewSequentialTaskRunRow,
+    NewSourceApprovalRow, NewTaskAttemptRow, NewTaskRow, NewToolInvocationRow, NoopFaultHook,
+    NoopGraphFaultHook, PlatformInfo, ProcessExecutionPatch, ProcessExecutorPort,
+    ProcessOutputCallback, RenewedLockInfo, ReplacePlanPayload, SequentialTaskRunPatch,
+    StoragePort, StorageStatus, TaskAttemptPatch, TaskStatePatch, UpsertProjectExecutionConfigRow,
+    VerifiedDeadOwnerProof, SINGLETON_LOCK_KEY, SINGLETON_RELEASED_OWNER_PREFIX,
 };
 #[cfg(feature = "test-fault-injection")]
 pub use ports::{LoopFaultHook, LoopFaultPoint};

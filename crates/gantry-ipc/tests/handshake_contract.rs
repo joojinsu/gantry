@@ -63,14 +63,18 @@ fn protocol_version_numeric_ordering_and_negotiation() {
 }
 
 #[test]
-fn capability_supports_only_unary_v1_in_slice_1a() {
+fn capability_supports_unary_v1_and_async_jobs_v1_only() {
     assert_eq!(IpcCapability::UnaryV1.as_str(), "unary_v1");
+    assert_eq!(IpcCapability::AsyncJobsV1.as_str(), "async_jobs_v1");
     assert_eq!(
         IpcCapability::parse_supported("unary_v1"),
         Some(IpcCapability::UnaryV1)
     );
+    assert_eq!(
+        IpcCapability::parse_supported("async_jobs_v1"),
+        Some(IpcCapability::AsyncJobsV1)
+    );
     assert_eq!(IpcCapability::parse_supported("event_push_v1"), None);
-    assert_eq!(IpcCapability::parse_supported("async_jobs_v1"), None);
     assert_eq!(IpcCapability::parse_supported(""), None);
 }
 
@@ -151,7 +155,7 @@ fn evaluate_handshake_accepts_valid_and_rejects_with_fixed_codes() {
     // 3. Unsupported capability (all requested capabilities are mandatory)
     for bad_caps in [
         serde_json::json!(["event_push_v1"]),
-        serde_json::json!(["unary_v1", "async_jobs_v1"]),
+        serde_json::json!(["unary_v1", "event_push_v1"]),
     ] {
         let req: HandshakeRequest =
             serde_json::from_str(&sample_request_json(&[("capabilities", bad_caps)]))

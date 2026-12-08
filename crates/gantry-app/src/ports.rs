@@ -1,10 +1,15 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use gantry_domain::{
-    ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ChangeItemId, ChangeOperationKind,
-    ChangeRequestId, ChangeRequestStatus, CheckpointId, EvaluationId, EvaluationVerdict,
-    GraphRunId, GraphRunStatus, HarnessSnapshotId, ItemApplyState, MissionId, MissionStatus,
-    NodeExecutionId, NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus, ScanId,
-    SideEffectClass, TaskAttemptId, TaskId, TaskStatus, ToolInvocationId, UtcTimestamp,
-    ValidationReportId, ValidationStatus,
+    ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, AsyncJobId, AsyncJobStatus,
+    ChangeItemId, ChangeOperationKind, ChangeRequestId, ChangeRequestStatus, CheckpointId,
+    EvaluationId, EvaluationVerdict, GitCommitRecordId, GraphRunId, GraphRunStatus,
+    HarnessOnboardingAction, HarnessSnapshotId, ItemApplyState, MissionId, MissionStatus,
+    NodeExecutionId, NodeExecutionStatus, PlanOrigin, ProcessExecutionId, ProcessExecutionKind,
+    ProcessExecutionStatus, ProjectId, ProjectStatus, ScanId, SequentialExecId,
+    SequentialTaskRunStatus, SideEffectClass, SourceApprovalKind, TaskAttemptId, TaskId,
+    TaskStatus, ToolInvocationId, UtcTimestamp, ValidationReportId, ValidationStatus,
 };
 use gantry_graph::{
     AgentProviderProfile, GraphNodeType, GraphRunUsage, ProviderAvailability, ToolAvailability,
@@ -19,13 +24,18 @@ use crate::dto::{
     ChangeRequestSummary, HarnessArtifactSummary, HarnessSnapshotSummary, HarnessValidationResult,
     JournalEntryRecord, ProjectRecord,
 };
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::graph_dto::{
     CheckpointRecord, EventEnvelope, GraphNodeExecutionRecord, GraphRunSummary,
     ToolInvocationRecord,
 };
 use crate::loop_dto::{
     LoopEvaluationRecord, MissionSummary, RunValidationReportRecord, TaskAttemptRecord, TaskRecord,
+};
+use crate::mvp_dto::{
+    AsyncJobRecord, GitCommitRecord, GitDiffReport, GitRepoInfo, GitStatusReport,
+    ProcessExecutionRecord, ProcessRunOutcome, ProcessRunSpec, ProjectExecutionConfig,
+    SequentialTaskRunRecord, SourceApprovalRecord,
 };
 
 /// Platform metadata returned by `GetPlatformInfo`.
@@ -156,6 +166,49 @@ pub trait HarnessFsPort: Send + Sync {
         root_path: &str,
         op: &FsRollbackOperation,
     ) -> AppResult<FsRollbackOutcome>;
+    fn write_bootstrap_harness_files(
+        &self,
+        _root_path: &str,
+        _project_name: &str,
+        _adapter_profile: &str,
+    ) -> AppResult<(HarnessOnboardingAction, Vec<String>)> {
+        Err(AppError::Configuration {
+            message: "write_bootstrap_harness_files not implemented on HarnessFsPort".to_string(),
+        })
+    }
+}
+
+/// Callback invoked on incremental redacted process output chunks.
+pub type ProcessOutputCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Supervised local child process runner for configured Agent CLIs and project Test runners.
+pub trait ProcessExecutorPort: Send + Sync {
+    fn run_process(
+        &self,
+        spec: &ProcessRunSpec,
+        cancel: Arc<AtomicBool>,
+        on_output: Option<ProcessOutputCallback>,
+    ) -> AppResult<ProcessRunOutcome>;
+}
+
+/// Read/review/explicit-stage/local-commit Git boundary (Push excluded).
+pub trait GitPort: Send + Sync {
+    fn inspect_repo(&self, canonical_root: &str) -> AppResult<GitRepoInfo>;
+    fn status(&self, project_id: &ProjectId, canonical_root: &str) -> AppResult<GitStatusReport>;
+    fn diff(
+        &self,
+        project_id: &ProjectId,
+        canonical_root: &str,
+        staged: bool,
+        files: &[String],
+    ) -> AppResult<GitDiffReport>;
+    fn stage_files(
+        &self,
+        project_id: &ProjectId,
+        canonical_root: &str,
+        files: &[String],
+    ) -> AppResult<(GitStatusReport, GitDiffReport)>;
+    fn commit_staged(&self, canonical_root: &str, message: &str) -> AppResult<(String, String)>;
 }
 
 // ============================================================================
@@ -673,6 +726,339 @@ pub trait StoragePort: Send + Sync {
         mission_id: &MissionId,
     ) -> AppResult<Vec<GraphRunSummary>>;
     fn list_orphan_graph_runs_for_task(&self, task_id: &TaskId) -> AppResult<Vec<GraphRunSummary>>;
+
+    // ========================================================================
+    // Personal MVP: Project Execution Config, Source Approvals, Sequential Runs, Processes, Git, Async Jobs
+    // ========================================================================
+    fn upsert_project_execution_config(
+        &self,
+        cfg: &UpsertProjectExecutionConfigRow,
+    ) -> AppResult<ProjectExecutionConfig> {
+        let _ = cfg;
+        Err(AppError::Configuration {
+            message: "project execution config store unavailable".to_string(),
+        })
+    }
+
+    fn get_project_execution_config(
+        &self,
+        project_id: &ProjectId,
+    ) -> AppResult<Option<ProjectExecutionConfig>> {
+        let _ = project_id;
+        Ok(None)
+    }
+
+    fn set_active_selected_project(
+        &self,
+        project_id: &ProjectId,
+        now_utc: &str,
+    ) -> AppResult<ProjectExecutionConfig> {
+        let _ = (project_id, now_utc);
+        Err(AppError::Configuration {
+            message: "project execution config store unavailable".to_string(),
+        })
+    }
+
+    fn get_active_selected_project_id(&self) -> AppResult<Option<ProjectId>> {
+        Ok(None)
+    }
+
+    fn insert_source_approval(
+        &self,
+        row: &NewSourceApprovalRow,
+    ) -> AppResult<SourceApprovalRecord> {
+        let _ = row;
+        Err(AppError::Configuration {
+            message: "source approval store unavailable".to_string(),
+        })
+    }
+
+    fn get_source_approval(&self, approval_id: &str) -> AppResult<Option<SourceApprovalRecord>> {
+        let _ = approval_id;
+        Ok(None)
+    }
+
+    fn list_source_approvals(
+        &self,
+        project_id: Option<&ProjectId>,
+        mission_id: Option<&MissionId>,
+    ) -> AppResult<Vec<SourceApprovalRecord>> {
+        let _ = (project_id, mission_id);
+        Ok(Vec::new())
+    }
+
+    fn decide_source_approval(
+        &self,
+        approval_id: &str,
+        status: ApprovalRequestStatus,
+        decided_by: &str,
+        rationale: &str,
+        decided_at: &str,
+    ) -> AppResult<SourceApprovalRecord> {
+        let _ = (approval_id, status, decided_by, rationale, decided_at);
+        Err(AppError::Configuration {
+            message: "source approval store unavailable".to_string(),
+        })
+    }
+
+    fn insert_sequential_task_run(
+        &self,
+        row: &NewSequentialTaskRunRow,
+    ) -> AppResult<SequentialTaskRunRecord> {
+        let _ = row;
+        Err(AppError::Configuration {
+            message: "sequential task run store unavailable".to_string(),
+        })
+    }
+
+    fn update_sequential_task_run(
+        &self,
+        patch: &SequentialTaskRunPatch,
+    ) -> AppResult<SequentialTaskRunRecord> {
+        let _ = patch;
+        Err(AppError::Configuration {
+            message: "sequential task run store unavailable".to_string(),
+        })
+    }
+
+    fn get_sequential_task_run(
+        &self,
+        exec_id: &SequentialExecId,
+    ) -> AppResult<Option<SequentialTaskRunRecord>> {
+        let _ = exec_id;
+        Ok(None)
+    }
+
+    fn list_sequential_task_runs(
+        &self,
+        mission_id: Option<&MissionId>,
+        task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<SequentialTaskRunRecord>> {
+        let _ = (mission_id, task_id);
+        Ok(Vec::new())
+    }
+
+    fn insert_process_execution(
+        &self,
+        row: &NewProcessExecutionRow,
+    ) -> AppResult<ProcessExecutionRecord> {
+        let _ = row;
+        Err(AppError::Configuration {
+            message: "process execution store unavailable".to_string(),
+        })
+    }
+
+    fn update_process_execution(
+        &self,
+        patch: &ProcessExecutionPatch,
+    ) -> AppResult<ProcessExecutionRecord> {
+        let _ = patch;
+        Err(AppError::Configuration {
+            message: "process execution store unavailable".to_string(),
+        })
+    }
+
+    fn get_process_execution(
+        &self,
+        proc_id: &ProcessExecutionId,
+    ) -> AppResult<Option<ProcessExecutionRecord>> {
+        let _ = proc_id;
+        Ok(None)
+    }
+
+    fn list_process_executions(
+        &self,
+        project_id: Option<&ProjectId>,
+        mission_id: Option<&MissionId>,
+        task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<ProcessExecutionRecord>> {
+        let _ = (project_id, mission_id, task_id);
+        Ok(Vec::new())
+    }
+
+    fn insert_git_commit_record(&self, row: &NewGitCommitRow) -> AppResult<GitCommitRecord> {
+        let _ = row;
+        Err(AppError::Configuration {
+            message: "git commit store unavailable".to_string(),
+        })
+    }
+
+    fn list_git_commit_records(&self, project_id: &ProjectId) -> AppResult<Vec<GitCommitRecord>> {
+        let _ = project_id;
+        Ok(Vec::new())
+    }
+
+    fn insert_async_job(&self, row: &NewAsyncJobRow) -> AppResult<AsyncJobRecord> {
+        let _ = row;
+        Err(AppError::Configuration {
+            message: "async job store unavailable".to_string(),
+        })
+    }
+
+    fn update_async_job(&self, patch: &AsyncJobPatch) -> AppResult<AsyncJobRecord> {
+        let _ = patch;
+        Err(AppError::Configuration {
+            message: "async job store unavailable".to_string(),
+        })
+    }
+
+    fn get_async_job(&self, job_id: &AsyncJobId) -> AppResult<Option<AsyncJobRecord>> {
+        let _ = job_id;
+        Ok(None)
+    }
+
+    fn list_async_jobs(&self, mission_id: Option<&MissionId>) -> AppResult<Vec<AsyncJobRecord>> {
+        let _ = mission_id;
+        Ok(Vec::new())
+    }
+
+    fn has_v5_mvp_schema(&self) -> bool {
+        false
+    }
+
+    fn mark_inflight_mvp_rows_interrupted(&self, now_utc: &str) -> AppResult<u64> {
+        let _ = now_utc;
+        Ok(0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertProjectExecutionConfigRow {
+    pub project_id: ProjectId,
+    pub is_active_selected: Option<bool>,
+    pub is_git_repo: bool,
+    pub git_default_branch: Option<String>,
+    pub agent_executable: Option<String>,
+    pub agent_args_json: String,
+    pub agent_timeout_secs: u64,
+    pub test_executable: Option<String>,
+    pub test_args_json: String,
+    pub test_timeout_secs: u64,
+    pub allow_self_approval: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSourceApprovalRow {
+    pub approval_id: String,
+    pub project_id: ProjectId,
+    pub mission_id: Option<MissionId>,
+    pub task_id: Option<TaskId>,
+    pub exec_id: Option<SequentialExecId>,
+    pub approval_kind: SourceApprovalKind,
+    pub canonical_project_root: String,
+    pub base_git_head: String,
+    pub selected_files_json: String,
+    pub diff_or_op_digest: String,
+    pub summary: String,
+    pub requested_by: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSequentialTaskRunRow {
+    pub exec_id: SequentialExecId,
+    pub mission_id: MissionId,
+    pub task_id: TaskId,
+    pub project_id: ProjectId,
+    pub attempt_no: u32,
+    pub status: SequentialTaskRunStatus,
+    pub base_git_head: String,
+    pub approval_id: Option<String>,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SequentialTaskRunPatch {
+    pub exec_id: SequentialExecId,
+    pub status: SequentialTaskRunStatus,
+    pub is_active: Option<bool>,
+    pub approval_id: Option<Option<String>>,
+    pub commit_approval_id: Option<Option<String>>,
+    pub agent_exec_id: Option<Option<ProcessExecutionId>>,
+    pub test_exec_id: Option<Option<ProcessExecutionId>>,
+    pub post_agent_validation_status: Option<Option<ValidationStatus>>,
+    pub post_agent_validation_digest: Option<Option<String>>,
+    pub commit_sha: Option<Option<String>>,
+    pub error_code: Option<Option<String>>,
+    pub error_message: Option<Option<String>>,
+    pub finished_at: Option<Option<String>>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewProcessExecutionRow {
+    pub proc_id: ProcessExecutionId,
+    pub project_id: ProjectId,
+    pub mission_id: Option<MissionId>,
+    pub task_id: Option<TaskId>,
+    pub exec_id: Option<SequentialExecId>,
+    pub job_id: Option<AsyncJobId>,
+    pub kind: ProcessExecutionKind,
+    pub executable: String,
+    pub args_json: String,
+    pub working_dir: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessExecutionPatch {
+    pub proc_id: ProcessExecutionId,
+    pub status: ProcessExecutionStatus,
+    pub exit_code: Option<Option<i32>>,
+    pub stdout_redacted: String,
+    pub stderr_redacted: String,
+    pub output_truncated: bool,
+    pub failure_reason: Option<Option<String>>,
+    pub finished_at: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub now_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewGitCommitRow {
+    pub commit_record_id: GitCommitRecordId,
+    pub project_id: ProjectId,
+    pub mission_id: Option<MissionId>,
+    pub task_id: Option<TaskId>,
+    pub exec_id: Option<SequentialExecId>,
+    pub approval_id: String,
+    pub branch_name: String,
+    pub base_head_sha: String,
+    pub commit_sha: String,
+    pub commit_message: String,
+    pub staged_files_json: String,
+    pub staged_diff_digest: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAsyncJobRow {
+    pub job_id: AsyncJobId,
+    pub project_id: Option<ProjectId>,
+    pub mission_id: Option<MissionId>,
+    pub task_id: Option<TaskId>,
+    pub operation: String,
+    pub actor: String,
+    pub correlation_id: String,
+    pub idempotency_key: Option<String>,
+    pub payload_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AsyncJobPatch {
+    pub job_id: AsyncJobId,
+    pub status: AsyncJobStatus,
+    pub result_json: Option<Option<String>>,
+    pub output_tail: Option<String>,
+    pub error_code: Option<Option<String>>,
+    pub error_message: Option<Option<String>>,
+    pub started_at: Option<Option<String>>,
+    pub finished_at: Option<Option<String>>,
+    pub now_utc: String,
 }
 
 // ============================================================================

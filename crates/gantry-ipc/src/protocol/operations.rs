@@ -59,6 +59,21 @@ pub enum IpcOperation {
     GetLoopStatus,
     ListLoopEvaluations,
     InspectRetrySafety,
+    GetActiveProject,
+    GetProjectExecutionConfig,
+    ListSourceApprovals,
+    GetSourceApproval,
+    ListSequentialTaskRuns,
+    GetSequentialTaskRun,
+    ListProcessExecutions,
+    GetProcessExecution,
+    GitInspectRepo,
+    GitStatus,
+    GitDiff,
+    ListGitCommits,
+    GetAsyncJob,
+    ListAsyncJobs,
+    ReadAsyncJobOutput,
 
     // Short-Bounded Persistent-Idempotent Mutation (4)
     CreateMission,
@@ -66,7 +81,7 @@ pub enum IpcOperation {
     PauseMission,
     CancelMission,
 
-    // Short-Bounded Non-Persistent-Idempotent Mutation (15)
+    // Short-Bounded Non-Persistent-Idempotent Mutation (24)
     RegisterProject,
     UpdateProjectMetadata,
     ArchiveProject,
@@ -82,14 +97,24 @@ pub enum IpcOperation {
     UpdateTask,
     ReorderTasks,
     BindTaskGraph,
+    SelectActiveProject,
+    UpdateProjectExecutionConfig,
+    ApproveSourceOperation,
+    DenySourceOperation,
+    GitStageFiles,
+    RequestGitCommitApproval,
+    ExecuteApprovedGitCommit,
+    StartAsyncJob,
+    CancelAsyncJob,
 
     // Heavy-Bounded Query (2)
     GetStorageStatus,
     ListGraphDefinitions,
 
-    // Heavy-Bounded Mutation (8)
+    // Heavy-Bounded Mutation (9)
     ScanProjectHarness,
     ValidateHarness,
+    OnboardProjectHarness,
     ValidateHarnessChangeRequest,
     SetChangePlan,
     ApplyApprovedHarnessChange,
@@ -99,7 +124,7 @@ pub enum IpcOperation {
 }
 
 impl IpcOperation {
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 91] = [
         // Control-plane (3)
         Self::EnginePing,
         Self::EngineStatus,
@@ -139,12 +164,27 @@ impl IpcOperation {
         Self::GetLoopStatus,
         Self::ListLoopEvaluations,
         Self::InspectRetrySafety,
+        Self::GetActiveProject,
+        Self::GetProjectExecutionConfig,
+        Self::ListSourceApprovals,
+        Self::GetSourceApproval,
+        Self::ListSequentialTaskRuns,
+        Self::GetSequentialTaskRun,
+        Self::ListProcessExecutions,
+        Self::GetProcessExecution,
+        Self::GitInspectRepo,
+        Self::GitStatus,
+        Self::GitDiff,
+        Self::ListGitCommits,
+        Self::GetAsyncJob,
+        Self::ListAsyncJobs,
+        Self::ReadAsyncJobOutput,
         // Short-Bounded Persistent-Idempotent Mutation (4)
         Self::CreateMission,
         Self::CreateTask,
         Self::PauseMission,
         Self::CancelMission,
-        // Short-Bounded Non-Persistent-Idempotent Mutation (15)
+        // Short-Bounded Non-Persistent-Idempotent Mutation (24)
         Self::RegisterProject,
         Self::UpdateProjectMetadata,
         Self::ArchiveProject,
@@ -160,12 +200,22 @@ impl IpcOperation {
         Self::UpdateTask,
         Self::ReorderTasks,
         Self::BindTaskGraph,
+        Self::SelectActiveProject,
+        Self::UpdateProjectExecutionConfig,
+        Self::ApproveSourceOperation,
+        Self::DenySourceOperation,
+        Self::GitStageFiles,
+        Self::RequestGitCommitApproval,
+        Self::ExecuteApprovedGitCommit,
+        Self::StartAsyncJob,
+        Self::CancelAsyncJob,
         // Heavy-Bounded Query (2)
         Self::GetStorageStatus,
         Self::ListGraphDefinitions,
-        // Heavy-Bounded Mutation (8)
+        // Heavy-Bounded Mutation (9)
         Self::ScanProjectHarness,
         Self::ValidateHarness,
+        Self::OnboardProjectHarness,
         Self::ValidateHarnessChangeRequest,
         Self::SetChangePlan,
         Self::ApplyApprovedHarnessChange,
@@ -213,6 +263,21 @@ impl IpcOperation {
             Self::GetLoopStatus => "get_loop_status",
             Self::ListLoopEvaluations => "list_loop_evaluations",
             Self::InspectRetrySafety => "inspect_retry_safety",
+            Self::GetActiveProject => "get_active_project",
+            Self::GetProjectExecutionConfig => "get_project_execution_config",
+            Self::ListSourceApprovals => "list_source_approvals",
+            Self::GetSourceApproval => "get_source_approval",
+            Self::ListSequentialTaskRuns => "list_sequential_task_runs",
+            Self::GetSequentialTaskRun => "get_sequential_task_run",
+            Self::ListProcessExecutions => "list_process_executions",
+            Self::GetProcessExecution => "get_process_execution",
+            Self::GitInspectRepo => "git_inspect_repo",
+            Self::GitStatus => "git_status",
+            Self::GitDiff => "git_diff",
+            Self::ListGitCommits => "list_git_commits",
+            Self::GetAsyncJob => "get_async_job",
+            Self::ListAsyncJobs => "list_async_jobs",
+            Self::ReadAsyncJobOutput => "read_async_job_output",
             Self::CreateMission => "create_mission",
             Self::CreateTask => "create_task",
             Self::PauseMission => "pause_mission",
@@ -232,10 +297,20 @@ impl IpcOperation {
             Self::UpdateTask => "update_task",
             Self::ReorderTasks => "reorder_tasks",
             Self::BindTaskGraph => "bind_task_graph",
+            Self::SelectActiveProject => "select_active_project",
+            Self::UpdateProjectExecutionConfig => "update_project_execution_config",
+            Self::ApproveSourceOperation => "approve_source_operation",
+            Self::DenySourceOperation => "deny_source_operation",
+            Self::GitStageFiles => "git_stage_files",
+            Self::RequestGitCommitApproval => "request_git_commit_approval",
+            Self::ExecuteApprovedGitCommit => "execute_approved_git_commit",
+            Self::StartAsyncJob => "start_async_job",
+            Self::CancelAsyncJob => "cancel_async_job",
             Self::GetStorageStatus => "get_storage_status",
             Self::ListGraphDefinitions => "list_graph_definitions",
             Self::ScanProjectHarness => "scan_project_harness",
             Self::ValidateHarness => "validate_harness",
+            Self::OnboardProjectHarness => "onboard_project_harness",
             Self::ValidateHarnessChangeRequest => "validate_harness_change_request",
             Self::SetChangePlan => "set_change_plan",
             Self::ApplyApprovedHarnessChange => "apply_approved_harness_change",
@@ -287,7 +362,22 @@ impl IpcOperation {
             | Self::ListTaskAttempts
             | Self::GetLoopStatus
             | Self::ListLoopEvaluations
-            | Self::InspectRetrySafety => IpcOperationClass::ShortBoundedQuery,
+            | Self::InspectRetrySafety
+            | Self::GetActiveProject
+            | Self::GetProjectExecutionConfig
+            | Self::ListSourceApprovals
+            | Self::GetSourceApproval
+            | Self::ListSequentialTaskRuns
+            | Self::GetSequentialTaskRun
+            | Self::ListProcessExecutions
+            | Self::GetProcessExecution
+            | Self::GitInspectRepo
+            | Self::GitStatus
+            | Self::GitDiff
+            | Self::ListGitCommits
+            | Self::GetAsyncJob
+            | Self::ListAsyncJobs
+            | Self::ReadAsyncJobOutput => IpcOperationClass::ShortBoundedQuery,
             Self::CreateMission
             | Self::CreateTask
             | Self::PauseMission
@@ -306,12 +396,22 @@ impl IpcOperation {
             | Self::UpdateMission
             | Self::UpdateTask
             | Self::ReorderTasks
-            | Self::BindTaskGraph => IpcOperationClass::ShortBoundedMutation,
+            | Self::BindTaskGraph
+            | Self::SelectActiveProject
+            | Self::UpdateProjectExecutionConfig
+            | Self::ApproveSourceOperation
+            | Self::DenySourceOperation
+            | Self::GitStageFiles
+            | Self::RequestGitCommitApproval
+            | Self::ExecuteApprovedGitCommit
+            | Self::StartAsyncJob
+            | Self::CancelAsyncJob => IpcOperationClass::ShortBoundedMutation,
             Self::GetStorageStatus | Self::ListGraphDefinitions => {
                 IpcOperationClass::HeavyBoundedQuery
             }
             Self::ScanProjectHarness
             | Self::ValidateHarness
+            | Self::OnboardProjectHarness
             | Self::ValidateHarnessChangeRequest
             | Self::SetChangePlan
             | Self::ApplyApprovedHarnessChange
@@ -368,6 +468,21 @@ impl IpcOperation {
                 | Self::GetLoopStatus
                 | Self::ListLoopEvaluations
                 | Self::InspectRetrySafety
+                | Self::GetActiveProject
+                | Self::GetProjectExecutionConfig
+                | Self::ListSourceApprovals
+                | Self::GetSourceApproval
+                | Self::ListSequentialTaskRuns
+                | Self::GetSequentialTaskRun
+                | Self::ListProcessExecutions
+                | Self::GetProcessExecution
+                | Self::GitInspectRepo
+                | Self::GitStatus
+                | Self::GitDiff
+                | Self::ListGitCommits
+                | Self::GetAsyncJob
+                | Self::ListAsyncJobs
+                | Self::ReadAsyncJobOutput
                 | Self::GetStorageStatus
                 | Self::ListGraphDefinitions
         )
@@ -770,7 +885,7 @@ mod tests {
         assert!(json.len() <= MAX_SHUTDOWN_ACK_RECEIPT_BYTES);
         assert!(serde_json::from_str::<IpcShutdownAckReceipt>(&json).is_ok());
         assert!(IpcOperation::parse_wire_name("shutdown_ack_receipt").is_none());
-        assert_eq!(IpcOperation::ALL.len(), 66);
+        assert_eq!(IpcOperation::ALL.len(), 91);
 
         let extra = format!(
             r#"{{"control_kind":"shutdown_ack_receipt","protocol_version":{},"request_id":"req-9","correlation_id":"cor-9","extra":1}}"#,

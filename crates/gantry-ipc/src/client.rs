@@ -91,7 +91,10 @@ mod win_client {
                 client_kind,
                 client_version,
                 client_id,
-                capabilities: vec![IpcCapability::UnaryV1.as_str().to_string()],
+                capabilities: vec![
+                    IpcCapability::UnaryV1.as_str().to_string(),
+                    IpcCapability::AsyncJobsV1.as_str().to_string(),
+                ],
             };
             let json = serde_json::to_vec(&req).map_err(|_| IpcClientError::ProtocolViolation {
                 code: IpcLocalErrorCode::FrameEncodingInvalid,
@@ -445,6 +448,41 @@ impl LocalIpcClient {
         _client_version: impl Into<String>,
         _client_id: impl Into<String>,
     ) -> IpcClientResult<Self> {
+        Err(IpcClientError::TransportBeforeDispatch {
+            code: IpcLocalErrorCode::PipeNotFound,
+            retryable: false,
+        })
+    }
+
+    pub fn call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &mut self,
+        _op: IpcOperation,
+        _actor: IpcActorContext,
+        _correlation_id: impl Into<String>,
+        _idempotency_key: Option<&str>,
+        _params: &Req,
+    ) -> IpcClientResult<Resp> {
+        Err(IpcClientError::TransportBeforeDispatch {
+            code: IpcLocalErrorCode::PipeNotFound,
+            retryable: false,
+        })
+    }
+
+    pub fn engine_status(
+        &mut self,
+        _actor: IpcActorContext,
+    ) -> IpcClientResult<EngineStatusSnapshot> {
+        Err(IpcClientError::TransportBeforeDispatch {
+            code: IpcLocalErrorCode::PipeNotFound,
+            retryable: false,
+        })
+    }
+
+    pub fn engine_shutdown(
+        &mut self,
+        _actor: IpcActorContext,
+        _mode: IpcShutdownMode,
+    ) -> IpcClientResult<EngineShutdownAck> {
         Err(IpcClientError::TransportBeforeDispatch {
             code: IpcLocalErrorCode::PipeNotFound,
             retryable: false,

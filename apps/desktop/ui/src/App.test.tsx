@@ -1043,3 +1043,258 @@ describe('Mission 04 Engineering Loop Workspace', () => {
     expect(client.pollEvents).toHaveBeenCalled();
   });
 });
+
+describe('Personal MVP Sequential Flow, Onboarding, Config & Git Local Commit', () => {
+  it('supports Harness onboarding, execution config update, source approval, Git stage/commit request, and shows Push Disabled', async () => {
+    const base = createMockClient();
+    const client: GantryApiClient = {
+      ...base,
+      onboardProjectHarness: vi.fn(async () => ({
+        project: (await base.listProjects())[0],
+        git_repo: {
+          is_git_repo: true,
+          canonical_root: 'C:\\demo',
+          current_branch: 'main',
+          head_sha: 'abc1234567890',
+          is_dirty: false,
+        },
+        action: 'InitializedNew' as const,
+        created_files: ['.gantry/harness.toml'],
+        scan: await base.scanProjectHarness('prj_demo'),
+        validation: await base.validateHarness('prj_demo'),
+        baseline_snapshot_id: 'hsn_1',
+      })),
+      selectActiveProject: vi.fn(async (pid) => ({
+        project_id: pid,
+        is_active_selected: true,
+        is_git_repo: true,
+        git_default_branch: 'main',
+        agent_executable: 'agy',
+        agent_args: ['run'],
+        agent_timeout_secs: 300,
+        test_executable: 'cargo',
+        test_args: ['test'],
+        test_timeout_secs: 300,
+        allow_self_approval: false,
+        push_enabled: false,
+        updated_at: '2026-12-07T00:00:00Z',
+      })),
+      getActiveProject: vi.fn(async () => (await base.listProjects())[0]),
+      getProjectExecutionConfig: vi.fn(async (pid) => ({
+        project_id: pid,
+        is_active_selected: true,
+        is_git_repo: true,
+        git_default_branch: 'main',
+        agent_executable: 'agy',
+        agent_args: ['run'],
+        agent_timeout_secs: 300,
+        test_executable: 'cargo',
+        test_args: ['test'],
+        test_timeout_secs: 300,
+        allow_self_approval: false,
+        push_enabled: false,
+        updated_at: '2026-12-07T00:00:00Z',
+      })),
+      updateProjectExecutionConfig: vi.fn(async (req) => ({
+        project_id: req.project_id,
+        is_active_selected: true,
+        is_git_repo: true,
+        git_default_branch: 'main',
+        agent_executable: req.agent_executable ?? null,
+        agent_args: req.agent_args ?? [],
+        agent_timeout_secs: req.agent_timeout_secs ?? 300,
+        test_executable: req.test_executable ?? null,
+        test_args: req.test_args ?? [],
+        test_timeout_secs: req.test_timeout_secs ?? 300,
+        allow_self_approval: false,
+        push_enabled: false,
+        updated_at: '2026-12-07T00:00:00Z',
+      })),
+      listSourceApprovals: vi.fn(async () => [
+        {
+          approval_id: 'sap_1',
+          project_id: 'prj_demo',
+          mission_id: 'msn_1',
+          task_id: 'tsk_1',
+          exec_id: 'seq_1',
+          approval_kind: 'TaskExecution' as const,
+          status: 'Pending' as const,
+          canonical_project_root: 'C:\\demo',
+          base_git_head: 'abc1234',
+          selected_files: ['src/lib.rs'],
+          diff_or_op_digest: 'sha256:op1',
+          summary: 'Execute sequential task #1',
+          requested_by: 'agent',
+          decided_by: null,
+          decision_rationale: null,
+          expires_at: '2026-12-07T01:00:00Z',
+          created_at: '2026-12-07T00:00:00Z',
+          decided_at: null,
+        },
+      ]),
+      approveSourceOperation: vi.fn(async (req) => ({
+        approval_id: req.approval_id,
+        project_id: 'prj_demo',
+        mission_id: 'msn_1',
+        task_id: 'tsk_1',
+        exec_id: 'seq_1',
+        approval_kind: 'TaskExecution' as const,
+        status: 'Approved' as const,
+        canonical_project_root: 'C:\\demo',
+        base_git_head: 'abc1234',
+        selected_files: ['src/lib.rs'],
+        diff_or_op_digest: req.expected_digest,
+        summary: 'Execute sequential task #1',
+        requested_by: 'agent',
+        decided_by: 'gui_user',
+        decision_rationale: req.rationale,
+        expires_at: '2026-12-07T01:00:00Z',
+        created_at: '2026-12-07T00:00:00Z',
+        decided_at: '2026-12-07T00:01:00Z',
+      })),
+      denySourceOperation: vi.fn(async () => ({} as never)),
+      listSequentialTaskRuns: vi.fn(async () => []),
+      listProcessExecutions: vi.fn(async () => []),
+      listAsyncJobs: vi.fn(async () => []),
+      gitStatus: vi.fn(async () => ({
+        project_id: 'prj_demo',
+        repo: {
+          is_git_repo: true,
+          canonical_root: 'C:\\demo',
+          current_branch: 'main',
+          head_sha: 'abc1234567890',
+          is_dirty: true,
+        },
+        entries: [
+          {
+            path: 'src/lib.rs',
+            index_status: ' ',
+            worktree_status: 'M',
+            staged: false,
+            modified_in_worktree: true,
+            untracked: false,
+          },
+        ],
+      })),
+      gitDiff: vi.fn(async () => ({
+        project_id: 'prj_demo',
+        head_sha: 'abc1234567890',
+        staged: false,
+        selected_files: ['src/lib.rs'],
+        diff_text: '+pub fn demo() {}',
+        diff_digest: 'sha256:diff1',
+      })),
+      gitStageFiles: vi.fn(async () =>
+        [
+          {
+            project_id: 'prj_demo',
+            repo: {
+              is_git_repo: true,
+              canonical_root: 'C:\\demo',
+              current_branch: 'main',
+              head_sha: 'abc1234567890',
+              is_dirty: true,
+            },
+            entries: [
+              {
+                path: 'src/lib.rs',
+                index_status: 'M',
+                worktree_status: ' ',
+                staged: true,
+                modified_in_worktree: false,
+                untracked: false,
+              },
+            ],
+          },
+          {
+            project_id: 'prj_demo',
+            head_sha: 'abc1234567890',
+            staged: true,
+            selected_files: ['src/lib.rs'],
+            diff_text: '+pub fn demo() {}',
+            diff_digest: 'sha256:staged1',
+          },
+        ] as [
+          {
+            project_id: string;
+            repo: {
+              is_git_repo: boolean;
+              canonical_root: string;
+              current_branch: string;
+              head_sha: string;
+              is_dirty: boolean;
+            };
+            entries: Array<{
+              path: string;
+              index_status: string;
+              worktree_status: string;
+              staged: boolean;
+              modified_in_worktree: boolean;
+              untracked: boolean;
+            }>;
+          },
+          {
+            project_id: string;
+            head_sha: string;
+            staged: boolean;
+            selected_files: string[];
+            diff_text: string;
+            diff_digest: string;
+          },
+        ],
+      ),
+      requestGitCommitApproval: vi.fn(async () => ({
+        approval_id: 'sap_commit_1',
+        project_id: 'prj_demo',
+        mission_id: 'msn_1',
+        task_id: 'tsk_1',
+        exec_id: null,
+        approval_kind: 'GitCommit' as const,
+        status: 'Pending' as const,
+        canonical_project_root: 'C:\\demo',
+        base_git_head: 'abc1234567890',
+        selected_files: ['src/lib.rs'],
+        diff_or_op_digest: 'sha256:staged1',
+        summary: 'Git commit: feat: demo',
+        requested_by: 'gui_user',
+        decided_by: null,
+        decision_rationale: null,
+        expires_at: '2026-12-07T01:00:00Z',
+        created_at: '2026-12-07T00:00:00Z',
+        decided_at: null,
+      })),
+      executeApprovedGitCommit: vi.fn(async () => ({} as never)),
+      listGitCommits: vi.fn(async () => []),
+      engineStatus: vi.fn(async () => ({
+        instance_id: 'eng_1',
+        profile_hash: '0011223344556677',
+        daemon_state: 'ready',
+        shutdown_phase: 'None',
+        pid: 4242,
+        singleton_fencing_token: 1,
+        latest_event_seq: 1,
+        active_heavy_ops: 0,
+      })),
+    };
+
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByText('Demo Repo')).toBeInTheDocument());
+    expect(screen.getByText(/Daemon PID 4242/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Onboard Harness' }));
+    await waitFor(() => expect(client.onboardProjectHarness).toHaveBeenCalledWith('prj_demo'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Execution Config' }));
+    await waitFor(() => expect(client.updateProjectExecutionConfig).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('tab', { name: /Engineering Loop/i }));
+    await waitFor(() => expect(screen.getByText(/Push Disabled \(Local Only\)/i)).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await waitFor(() =>
+      expect(client.approveSourceOperation).toHaveBeenCalledWith(
+        expect.objectContaining({ approval_id: 'sap_1', expected_digest: 'sha256:op1' }),
+      ),
+    );
+  });
+});

@@ -10,10 +10,12 @@ import type {
   ChangePlanDiff,
   ChangeRequestDetail,
   ChangeRequestSummary,
+  EngineStatusSnapshot,
   HarnessArtifactDetail,
   HarnessArtifactSummary,
   HarnessOverview,
   PlatformInfo,
+  ProjectExecutionConfig,
   ProjectRecord,
   RecoveryInspection,
   StorageStatus,
@@ -41,6 +43,14 @@ export function App({ client = tauriApiClient }: AppProps) {
   const [regAdapter, setRegAdapter] = useState('rust-sqlite');
   const [regDesc, setRegDesc] = useState('');
   const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
+  const [engineSnap, setEngineSnap] = useState<EngineStatusSnapshot | null>(null);
+  const [execConfig, setExecConfig] = useState<ProjectExecutionConfig | null>(null);
+  const [agentExeDraft, setAgentExeDraft] = useState('');
+  const [agentArgsDraft, setAgentArgsDraft] = useState('');
+  const [agentTimeoutDraft, setAgentTimeoutDraft] = useState(300);
+  const [testExeDraft, setTestExeDraft] = useState('');
+  const [testArgsDraft, setTestArgsDraft] = useState('');
+  const [testTimeoutDraft, setTestTimeoutDraft] = useState(300);
 
   // Harness state
   const [overview, setOverview] = useState<HarnessOverview | null>(null);
@@ -71,18 +81,21 @@ export function App({ client = tauriApiClient }: AppProps) {
     setLoading(true);
     setBannerError(null);
     try {
-      const [pi, st, prjList] = await Promise.all([
+      const [pi, st, prjList, activeProj, eng] = await Promise.all([
         client.getPlatformInfo(),
         client.getStorageStatus(),
         client.listProjects(),
+        client.getActiveProject ? client.getActiveProject().catch(() => null) : Promise.resolve(null),
+        client.engineStatus ? client.engineStatus().catch(() => null) : Promise.resolve(null),
       ]);
       setInfo(pi);
       setStorage(st);
       setProjects(prjList);
+      setEngineSnap(eng);
       setSelectedProjectId((prev) =>
         prev && prjList.some((p) => p.project_id === prev)
           ? prev
-          : (prjList[0]?.project_id ?? null),
+          : (activeProj?.project_id ?? prjList[0]?.project_id ?? null),
       );
     } catch (err) {
       setBannerError(
@@ -96,18 +109,30 @@ export function App({ client = tauriApiClient }: AppProps) {
   const refreshProjectDetails = useCallback(
     async (projectId: string) => {
       try {
-        const [ov, arts, chgs, rec, aud] = await Promise.all([
+        const [ov, arts, chgs, rec, aud, cfg] = await Promise.all([
           client.getHarnessOverview(projectId),
           client.listHarnessArtifacts(projectId),
           client.listHarnessChangeRequests(projectId),
           client.inspectHarnessRecovery(projectId),
           client.listAuditEvents(projectId, 50),
+          client.getProjectExecutionConfig
+            ? client.getProjectExecutionConfig(projectId).catch(() => null)
+            : Promise.resolve(null),
         ]);
         setOverview(ov);
         setArtifacts(arts);
         setChanges(chgs);
         setRecovery(rec);
         setAuditEvents(aud);
+        setExecConfig(cfg);
+        if (cfg) {
+          setAgentExeDraft(cfg.agent_executable ?? '');
+          setAgentArgsDraft(cfg.agent_args.join(' '));
+          setAgentTimeoutDraft(cfg.agent_timeout_secs);
+          setTestExeDraft(cfg.test_executable ?? '');
+          setTestArgsDraft(cfg.test_args.join(' '));
+          setTestTimeoutDraft(cfg.test_timeout_secs);
+        }
       } catch (err) {
         setBannerError(formatBackendError(err));
       }
@@ -173,6 +198,61 @@ export function App({ client = tauriApiClient }: AppProps) {
       );
       await refreshCore();
       await refreshProjectDetails(projectId);
+    } catch (err) {
+      setBannerError(formatBackendError(err));
+    }
+  };
+
+  const handleOnboardHarness = async (projectId: string) => {
+    if (!client.onboardProjectHarness) return;
+    setBannerError(null);
+    setBannerNotice(null);
+    try {
+      const rep = await client.onboardProjectHarness(projectId);
+      setBannerNotice(
+        `Harness onboarded (${rep.action}): validation=${rep.validation.status}, snapshot=${rep.baseline_snapshot_id ?? 'none'}`,
+      );
+      await refreshCore();
+      await refreshProjectDetails(projectId);
+    } catch (err) {
+      setBannerError(formatBackendError(err));
+    }
+  };
+
+  const handleSelectActiveProject = async (projectId: string) => {
+    if (!client.selectActiveProject) return;
+    setBannerError(null);
+    try {
+      const cfg = await client.selectActiveProject(projectId);
+      setExecConfig(cfg);
+      setBannerNotice(`Selected active Personal MVP project: ${projectId}`);
+      await refreshCore();
+    } catch (err) {
+      setBannerError(formatBackendError(err));
+    }
+  };
+
+  const handleSaveExecConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProjectId || !client.updateProjectExecutionConfig) return;
+    setBannerError(null);
+    try {
+      const parseArgs = (raw: string) =>
+        raw
+          .split(/\s+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      const updated = await client.updateProjectExecutionConfig({
+        project_id: selectedProjectId,
+        agent_executable: agentExeDraft.trim() || null,
+        agent_args: parseArgs(agentArgsDraft),
+        agent_timeout_secs: Number(agentTimeoutDraft),
+        test_executable: testExeDraft.trim() || null,
+        test_args: parseArgs(testArgsDraft),
+        test_timeout_secs: Number(testTimeoutDraft),
+      });
+      setExecConfig(updated);
+      setBannerNotice(`Saved Agent & Test execution config for ${selectedProjectId}`);
     } catch (err) {
       setBannerError(formatBackendError(err));
     }
@@ -425,6 +505,7 @@ export function App({ client = tauriApiClient }: AppProps) {
           <p className="subtitle">
             v{info?.version ?? '0.1.0'} · SQLite{' '}
             {storage ? `${storage.journal_mode.toUpperCase()} (${storage.canonical_tables_present}/${storage.canonical_tables_expected} tables)` : 'connecting...'}
+            {engineSnap ? ` · Daemon PID ${engineSnap.pid} (${engineSnap.daemon_state})` : ''}
           </p>
         </div>
 
@@ -621,6 +702,22 @@ export function App({ client = tauriApiClient }: AppProps) {
                 </dl>
 
                 <div className="actions">
+                  {client.onboardProjectHarness && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOnboardHarness(selectedProject.project_id)}
+                    >
+                      Onboard Harness
+                    </button>
+                  )}
+                  {client.selectActiveProject && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectActiveProject(selectedProject.project_id)}
+                    >
+                      {execConfig?.is_active_selected ? 'Active Project ✓' : 'Set Active Project'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleScanHarness(selectedProject.project_id)}
@@ -643,6 +740,75 @@ export function App({ client = tauriApiClient }: AppProps) {
                     </button>
                   )}
                 </div>
+
+                {client.updateProjectExecutionConfig && (
+                  <>
+                    <hr />
+                    <h3>Execution Config (Personal MVP Local CLI &amp; Test Runner)</h3>
+                    <p className="small muted">
+                      Git Repo: {execConfig?.is_git_repo ? `Yes (${execConfig.git_default_branch ?? 'HEAD'})` : 'Non-Git'} · Push: Disabled (Local Commit Only)
+                    </p>
+                    <form onSubmit={(e) => void handleSaveExecConfig(e)} className="form">
+                      <label>
+                        Agent CLI Executable (e.g. agy or path to local CLI)
+                        <input
+                          value={agentExeDraft}
+                          onChange={(e) => setAgentExeDraft(e.target.value)}
+                          placeholder="agy"
+                        />
+                      </label>
+                      <div className="grid-2-compact">
+                        <label>
+                          Agent Args (space-separated)
+                          <input
+                            value={agentArgsDraft}
+                            onChange={(e) => setAgentArgsDraft(e.target.value)}
+                            placeholder="run --non-interactive"
+                          />
+                        </label>
+                        <label>
+                          Agent Timeout (secs)
+                          <input
+                            type="number"
+                            min={1}
+                            max={3600}
+                            value={agentTimeoutDraft}
+                            onChange={(e) => setAgentTimeoutDraft(Number(e.target.value))}
+                          />
+                        </label>
+                      </div>
+                      <label>
+                        Test Runner Executable (e.g. cargo, npm, pytest)
+                        <input
+                          value={testExeDraft}
+                          onChange={(e) => setTestExeDraft(e.target.value)}
+                          placeholder="cargo"
+                        />
+                      </label>
+                      <div className="grid-2-compact">
+                        <label>
+                          Test Args (space-separated)
+                          <input
+                            value={testArgsDraft}
+                            onChange={(e) => setTestArgsDraft(e.target.value)}
+                            placeholder="test --locked --offline"
+                          />
+                        </label>
+                        <label>
+                          Test Timeout (secs)
+                          <input
+                            type="number"
+                            min={1}
+                            max={3600}
+                            value={testTimeoutDraft}
+                            onChange={(e) => setTestTimeoutDraft(Number(e.target.value))}
+                          />
+                        </label>
+                      </div>
+                      <button type="submit">Save Execution Config</button>
+                    </form>
+                  </>
+                )}
 
                 {confirmArchiveId === selectedProject.project_id && (
                   <div className="confirm-box" role="region" aria-label="Archive Confirmation">

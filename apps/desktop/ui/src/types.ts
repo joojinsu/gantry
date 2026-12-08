@@ -843,3 +843,221 @@ export interface MissionDetail {
   audit_events: AuditEventRecord[];
   recent_events: EventEnvelope[];
 }
+
+export type HarnessOnboardingAction = 'InitializedNew' | 'AdoptedExisting';
+
+export interface ProjectExecutionConfig {
+  project_id: string;
+  is_active_selected: boolean;
+  is_git_repo: boolean;
+  git_default_branch: string | null;
+  agent_executable: string | null;
+  agent_args: string[];
+  agent_timeout_secs: number;
+  test_executable: string | null;
+  test_args: string[];
+  test_timeout_secs: number;
+  allow_self_approval: boolean;
+  push_enabled: boolean;
+  updated_at: string;
+}
+
+export interface GitRepoInfo {
+  is_git_repo: boolean;
+  canonical_root: string;
+  current_branch: string;
+  head_sha: string;
+  is_dirty: boolean;
+}
+
+export interface GitStatusEntry {
+  path: string;
+  index_status: string;
+  worktree_status: string;
+  staged: boolean;
+  modified_in_worktree: boolean;
+  untracked: boolean;
+}
+
+export interface GitStatusReport {
+  project_id: string;
+  repo: GitRepoInfo;
+  entries: GitStatusEntry[];
+}
+
+export interface GitDiffReport {
+  project_id: string;
+  head_sha: string;
+  staged: boolean;
+  selected_files: string[];
+  diff_text: string;
+  diff_digest: string;
+}
+
+export interface HarnessOnboardingReport {
+  project: ProjectRecord;
+  git_repo: GitRepoInfo;
+  action: HarnessOnboardingAction;
+  created_files: string[];
+  scan: HarnessScanResult;
+  validation: HarnessValidationResult;
+  baseline_snapshot_id: string | null;
+}
+
+export type SourceApprovalKind = 'TaskExecution' | 'GitCommit';
+export type SourceApprovalStatus = 'Pending' | 'Approved' | 'Rejected' | 'Expired' | 'Cancelled';
+
+export interface SourceApprovalRecord {
+  approval_id: string;
+  project_id: string;
+  mission_id: string | null;
+  task_id: string | null;
+  exec_id: string | null;
+  approval_kind: SourceApprovalKind;
+  status: SourceApprovalStatus;
+  canonical_project_root: string;
+  base_git_head: string;
+  selected_files: string[];
+  diff_or_op_digest: string;
+  summary: string;
+  requested_by: string;
+  decided_by: string | null;
+  decision_rationale: string | null;
+  expires_at: string;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export type SequentialTaskRunStatus =
+  | 'Queued'
+  | 'WaitingApproval'
+  | 'Approved'
+  | 'RunningAgent'
+  | 'ValidatingHarness'
+  | 'RunningTest'
+  | 'WaitingCommitApproval'
+  | 'Committing'
+  | 'Completed'
+  | 'Failed'
+  | 'Cancelled'
+  | 'NeedsIntervention';
+
+export interface SequentialTaskRunRecord {
+  exec_id: string;
+  mission_id: string;
+  task_id: string;
+  project_id: string;
+  attempt_no: number;
+  status: SequentialTaskRunStatus;
+  is_active: boolean;
+  base_git_head: string;
+  approval_id: string | null;
+  commit_approval_id: string | null;
+  agent_exec_id: string | null;
+  test_exec_id: string | null;
+  post_agent_validation_status: ValidationStatus | null;
+  post_agent_validation_digest: string | null;
+  commit_sha: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export type ProcessExecutionKind = 'Agent' | 'Test';
+export type ProcessExecutionStatus =
+  | 'Queued'
+  | 'Running'
+  | 'Succeeded'
+  | 'Failed'
+  | 'TimedOut'
+  | 'Cancelled'
+  | 'Interrupted';
+
+export interface ProcessExecutionRecord {
+  proc_id: string;
+  project_id: string;
+  mission_id: string | null;
+  task_id: string | null;
+  exec_id: string | null;
+  job_id: string | null;
+  kind: ProcessExecutionKind;
+  executable: string;
+  args: string[];
+  working_dir: string;
+  status: ProcessExecutionStatus;
+  exit_code: number | null;
+  stdout_redacted: string;
+  stderr_redacted: string;
+  output_truncated: boolean;
+  failure_reason: string | null;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  updated_at: string;
+}
+
+export interface GitCommitRecord {
+  commit_record_id: string;
+  project_id: string;
+  mission_id: string | null;
+  task_id: string | null;
+  exec_id: string | null;
+  approval_id: string;
+  branch_name: string;
+  base_head_sha: string;
+  commit_sha: string;
+  commit_message: string;
+  staged_files: string[];
+  staged_diff_digest: string;
+  created_by: string;
+  created_at: string;
+}
+
+export type AsyncJobStatus =
+  | 'Queued'
+  | 'Running'
+  | 'Succeeded'
+  | 'Failed'
+  | 'Cancelled'
+  | 'Interrupted';
+
+export interface AsyncJobRecord {
+  job_id: string;
+  project_id: string | null;
+  mission_id: string | null;
+  task_id: string | null;
+  operation: string;
+  status: AsyncJobStatus;
+  output_tail: string;
+  result_json: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  actor: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export interface AsyncJobOutputView {
+  job_id: string;
+  status: AsyncJobStatus;
+  output_tail: string;
+  result_json: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  updated_at: string;
+}
+
+export interface EngineStatusSnapshot {
+  instance_id: string;
+  profile_hash: string;
+  daemon_state: string;
+  shutdown_phase: string;
+  pid: number;
+  singleton_fencing_token: number;
+  latest_event_seq: number;
+  active_heavy_ops: number;
+}

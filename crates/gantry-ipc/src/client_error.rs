@@ -272,9 +272,16 @@ impl IpcClientError {
             | Self::ProtocolViolation { code, .. } => AppError::Domain {
                 message: code.summary().to_string(),
             },
-            Self::UnsupportedOperation { .. } => AppError::Domain {
-                message: "operation requires async job API in a later protocol revision"
-                    .to_string(),
+            Self::UnsupportedOperation { code } => AppError::Domain {
+                message: match code {
+                    IpcErrorCode::IpcAsyncJobApiRequired => {
+                        "operation requires async job API in a later protocol revision".to_string()
+                    }
+                    IpcErrorCode::IpcUnsupportedCapability => {
+                        "operation requires an unsupported IPC capability".to_string()
+                    }
+                    other => format!("unsupported IPC operation: {}", other.as_str()),
+                },
             },
         }
     }

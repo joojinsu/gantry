@@ -240,3 +240,231 @@ impl fmt::Display for EvaluationVerdict {
         f.write_str(self.as_str())
     }
 }
+
+/// Outcome of mandatory Project Harness onboarding before Mission creation/execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HarnessOnboardingAction {
+    InitializedNew,
+    AdoptedExisting,
+}
+
+impl HarnessOnboardingAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::InitializedNew => "InitializedNew",
+            Self::AdoptedExisting => "AdoptedExisting",
+        }
+    }
+}
+
+/// Distinguishable scope for general source execution vs staged Git commit approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SourceApprovalKind {
+    TaskExecution,
+    GitCommit,
+}
+
+impl SourceApprovalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TaskExecution => "TaskExecution",
+            Self::GitCommit => "GitCommit",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "TaskExecution" => Some(Self::TaskExecution),
+            "GitCommit" => Some(Self::GitCommit),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SourceApprovalKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle states for Graph-free sequential Task execution attempts (`sequential_task_runs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SequentialTaskRunStatus {
+    Queued,
+    WaitingApproval,
+    Approved,
+    RunningAgent,
+    ValidatingHarness,
+    RunningTest,
+    WaitingCommitApproval,
+    Committing,
+    Completed,
+    Failed,
+    Cancelled,
+    NeedsIntervention,
+}
+
+impl SequentialTaskRunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::WaitingApproval => "WaitingApproval",
+            Self::Approved => "Approved",
+            Self::RunningAgent => "RunningAgent",
+            Self::ValidatingHarness => "ValidatingHarness",
+            Self::RunningTest => "RunningTest",
+            Self::WaitingCommitApproval => "WaitingCommitApproval",
+            Self::Committing => "Committing",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::NeedsIntervention => "NeedsIntervention",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Queued" => Some(Self::Queued),
+            "WaitingApproval" => Some(Self::WaitingApproval),
+            "Approved" => Some(Self::Approved),
+            "RunningAgent" => Some(Self::RunningAgent),
+            "ValidatingHarness" => Some(Self::ValidatingHarness),
+            "RunningTest" => Some(Self::RunningTest),
+            "WaitingCommitApproval" => Some(Self::WaitingCommitApproval),
+            "Committing" => Some(Self::Committing),
+            "Completed" => Some(Self::Completed),
+            "Failed" => Some(Self::Failed),
+            "Cancelled" => Some(Self::Cancelled),
+            "NeedsIntervention" => Some(Self::NeedsIntervention),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+impl fmt::Display for SequentialTaskRunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Kind of supervised local child process execution (`process_executions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProcessExecutionKind {
+    Agent,
+    Test,
+}
+
+impl ProcessExecutionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Test => "Test",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Agent" => Some(Self::Agent),
+            "Test" => Some(Self::Test),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ProcessExecutionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle outcome for supervised local Agent and Test child processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProcessExecutionStatus {
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+impl ProcessExecutionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::TimedOut => "TimedOut",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Running" => Some(Self::Running),
+            "Succeeded" => Some(Self::Succeeded),
+            "Failed" => Some(Self::Failed),
+            "TimedOut" => Some(Self::TimedOut),
+            "Cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ProcessExecutionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Persisted daemon async job status (`async_jobs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AsyncJobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl AsyncJobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::Interrupted => "Interrupted",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Queued" => Some(Self::Queued),
+            "Running" => Some(Self::Running),
+            "Succeeded" => Some(Self::Succeeded),
+            "Failed" => Some(Self::Failed),
+            "Cancelled" => Some(Self::Cancelled),
+            "Interrupted" => Some(Self::Interrupted),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
+    }
+}
+
+impl fmt::Display for AsyncJobStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

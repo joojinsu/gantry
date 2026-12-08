@@ -10,7 +10,7 @@ use gantry_ipc::{
     CURRENT_PROTOCOL_VERSION, MAX_CONCURRENT_HEAVY_OPS,
 };
 
-const ALL_71_PLATFORM_API_METHODS: [&str; 71] = [
+const ALL_96_PLATFORM_API_METHODS: [&str; 96] = [
     // Platform & Storage (2)
     "get_platform_info",
     "get_storage_status",
@@ -92,11 +92,37 @@ const ALL_71_PLATFORM_API_METHODS: [&str; 71] = [
     "get_loop_status",
     "list_loop_evaluations",
     "inspect_retry_safety",
+    // Personal MVP: Onboarding, Config, Source Approvals, Sequential Runs, Processes, Git, Async Jobs (25 unary)
+    "onboard_project_harness",
+    "select_active_project",
+    "get_active_project",
+    "get_project_execution_config",
+    "update_project_execution_config",
+    "list_source_approvals",
+    "get_source_approval",
+    "approve_source_operation",
+    "deny_source_operation",
+    "list_sequential_task_runs",
+    "get_sequential_task_run",
+    "list_process_executions",
+    "get_process_execution",
+    "git_inspect_repo",
+    "git_status",
+    "git_diff",
+    "git_stage_files",
+    "request_git_commit_approval",
+    "execute_approved_git_commit",
+    "list_git_commits",
+    "start_async_job",
+    "get_async_job",
+    "list_async_jobs",
+    "read_async_job_output",
+    "cancel_async_job",
 ];
 
 #[test]
-fn unary_v1_catalog_counts_and_71_platform_api_partition_are_exact() {
-    assert_eq!(IpcOperation::ALL.len(), 66);
+fn unary_v1_catalog_counts_and_96_platform_api_partition_are_exact() {
+    assert_eq!(IpcOperation::ALL.len(), 91);
     assert_eq!(ExcludedAsyncJobOperation::ALL.len(), 8);
     assert_eq!(DeferredEventPushOperation::ALL.len(), 2);
 
@@ -156,11 +182,11 @@ fn unary_v1_catalog_counts_and_71_platform_api_partition_are_exact() {
     }
 
     assert_eq!(control_count, 3);
-    assert_eq!(short_query_count, 34);
+    assert_eq!(short_query_count, 49);
     assert_eq!(short_mut_idemp_count, 4);
-    assert_eq!(short_mut_non_idemp_count, 15);
+    assert_eq!(short_mut_non_idemp_count, 24);
     assert_eq!(heavy_query_count, 2);
-    assert_eq!(heavy_mut_count, 8);
+    assert_eq!(heavy_mut_count, 9);
     assert_eq!(
         control_count
             + short_query_count
@@ -168,14 +194,14 @@ fn unary_v1_catalog_counts_and_71_platform_api_partition_are_exact() {
             + short_mut_non_idemp_count
             + heavy_query_count
             + heavy_mut_count,
-        66
+        91
     );
 
-    // Exhaustive 71 PlatformApi partition: 63 Unary + 8 JOB_REQUIRED
+    // Exhaustive 96 PlatformApi partition: 88 Unary + 8 JOB_REQUIRED
     let mut platform_set = HashSet::new();
     let mut unary_platform = 0usize;
     let mut job_required = 0usize;
-    for name in ALL_71_PLATFORM_API_METHODS {
+    for name in ALL_96_PLATFORM_API_METHODS {
         assert!(
             platform_set.insert(name),
             "duplicate PlatformApi name {name}"
@@ -193,9 +219,13 @@ fn unary_v1_catalog_counts_and_71_platform_api_partition_are_exact() {
             None => panic!("PlatformApi method '{name}' missing from v1 disposition catalog"),
         }
     }
-    assert_eq!(platform_set.len(), 71);
-    assert_eq!(unary_platform, 63);
+    assert_eq!(platform_set.len(), 96);
+    assert_eq!(unary_platform, 88);
     assert_eq!(job_required, 8);
+
+    // Push stays strictly disabled on IPC catalog.
+    assert_eq!(IpcOperation::parse_wire_name("git_push"), None);
+    assert_eq!(classify_platform_api_operation("git_push"), None);
 
     // Persistent idempotency: exact four and only four operations.
     let idemp_ops: Vec<&str> = IpcOperation::ALL
@@ -219,7 +249,7 @@ fn unary_v1_catalog_counts_and_71_platform_api_partition_are_exact() {
         .filter(|op| op.requires_heavy_admission())
         .map(IpcOperation::as_str)
         .collect();
-    assert_eq!(heavy_ops.len(), 10);
+    assert_eq!(heavy_ops.len(), 11);
     assert!(IpcOperation::GetStorageStatus.requires_heavy_admission());
     assert!(!IpcOperation::EngineStatus.requires_heavy_admission());
 

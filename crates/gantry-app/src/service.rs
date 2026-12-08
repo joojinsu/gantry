@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use chrono::Duration;
 use gantry_domain::{
     ApprovalDecisionId, ApprovalMode, ApprovalRequestId, ApprovalRequestStatus, ArtifactKind,
-    ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId, ChangeRequestStatus,
-    DiagnosticSeverity, ExpectedFileState, GraphRunId, GraphRunStatus, HarnessSnapshotId,
-    ItemApplyState, MissionId, NodeExecutionStatus, PlanOrigin, ProjectId, ProjectStatus,
-    ProtectionLevel, ScanId, TaskId, UtcTimestamp, ValidationReportId, ValidationStatus,
-    ValidatorPort,
+    AsyncJobId, ChangeItemId, ChangeOperationKind, ChangeOrigin, ChangeRequestId,
+    ChangeRequestStatus, DiagnosticSeverity, ExpectedFileState, GraphRunId, GraphRunStatus,
+    HarnessSnapshotId, ItemApplyState, MissionId, NodeExecutionStatus, PlanOrigin,
+    ProcessExecutionId, ProjectId, ProjectStatus, ProtectionLevel, ScanId, SequentialExecId,
+    TaskId, UtcTimestamp, ValidationReportId, ValidationStatus, ValidatorPort,
 };
 use gantry_graph::{AgentProviderPort, ToolExecutorPort};
 use gantry_harness::{
@@ -43,11 +44,18 @@ use crate::loop_dto::{
     MissionRecoveryInspection, MissionSummary, ReorderTasksInput, RequestTaskRetryInput,
     RetrySafetyInspection, TaskAttemptRecord, TaskRecord, UpdateMissionInput, UpdateTaskInput,
 };
+use crate::mvp_dto::{
+    ApproveSourceOperationInput, AsyncJobOutputView, AsyncJobRecord, DenySourceOperationInput,
+    ExecuteApprovedGitCommitInput, GitCommitRecord, GitDiffReport, GitRepoInfo, GitStageFilesInput,
+    GitStatusReport, HarnessOnboardingReport, ProcessExecutionRecord, ProjectExecutionConfig,
+    RequestGitCommitApprovalInput, RunProcessRequest, SequentialTaskRunRecord,
+    SourceApprovalRecord, StartAsyncJobInput, UpdateProjectExecutionConfigInput,
+};
 use crate::ports::{
     ApplyFaultHook, ApplyFaultPoint, CommitScanPayload, FsApplyOperation, FsRollbackOperation,
-    FsRollbackOutcome, HarnessFsPort, NewApprovalRequestRow, NewAuditEventRow, NewChangeRequestRow,
-    NewChangeValidationRow, NewEventStreamRow, NewProjectRow, NoopFaultHook, PlatformInfo,
-    ReplacePlanPayload, StoragePort, StorageStatus,
+    FsRollbackOutcome, GitPort, HarnessFsPort, NewApprovalRequestRow, NewAuditEventRow,
+    NewChangeRequestRow, NewChangeValidationRow, NewEventStreamRow, NewProjectRow, NoopFaultHook,
+    PlatformInfo, ProcessExecutorPort, ReplacePlanPayload, StoragePort, StorageStatus,
 };
 
 /// Number of canonical logical tables ratified by Mission 00 / REV-04.
@@ -408,6 +416,261 @@ pub trait PlatformApi: Send + Sync {
         ctx: &RequestContext,
         task_id: &TaskId,
     ) -> AppResult<RetrySafetyInspection>;
+
+    // Personal MVP: Harness Onboarding, Active Project Selection & Execution Config
+    fn onboard_project_harness(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: &ProjectId,
+    ) -> AppResult<HarnessOnboardingReport> {
+        Err(AppError::Configuration {
+            message: "mvp operation onboard_project_harness not implemented".to_string(),
+        })
+    }
+    fn select_active_project(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: &ProjectId,
+    ) -> AppResult<ProjectExecutionConfig> {
+        Err(AppError::Configuration {
+            message: "mvp operation select_active_project not implemented".to_string(),
+        })
+    }
+    fn get_active_project(&self, _ctx: &RequestContext) -> AppResult<Option<ProjectRecord>> {
+        Err(AppError::Configuration {
+            message: "mvp operation get_active_project not implemented".to_string(),
+        })
+    }
+    fn get_project_execution_config(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: &ProjectId,
+    ) -> AppResult<ProjectExecutionConfig> {
+        Err(AppError::Configuration {
+            message: "mvp operation get_project_execution_config not implemented".to_string(),
+        })
+    }
+    fn update_project_execution_config(
+        &self,
+        _ctx: &RequestContext,
+        _req: UpdateProjectExecutionConfigInput,
+    ) -> AppResult<ProjectExecutionConfig> {
+        Err(AppError::Configuration {
+            message: "mvp operation update_project_execution_config not implemented".to_string(),
+        })
+    }
+
+    // Personal MVP: Source Approvals & Sequential Task Runs
+    fn list_source_approvals(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: Option<&ProjectId>,
+        _mission_id: Option<&MissionId>,
+    ) -> AppResult<Vec<SourceApprovalRecord>> {
+        Err(AppError::Configuration {
+            message: "mvp operation list_source_approvals not implemented".to_string(),
+        })
+    }
+    fn get_source_approval(
+        &self,
+        _ctx: &RequestContext,
+        _approval_id: &str,
+    ) -> AppResult<SourceApprovalRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation get_source_approval not implemented".to_string(),
+        })
+    }
+    fn approve_source_operation(
+        &self,
+        _ctx: &RequestContext,
+        _req: ApproveSourceOperationInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation approve_source_operation not implemented".to_string(),
+        })
+    }
+    fn deny_source_operation(
+        &self,
+        _ctx: &RequestContext,
+        _req: DenySourceOperationInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation deny_source_operation not implemented".to_string(),
+        })
+    }
+    fn list_sequential_task_runs(
+        &self,
+        _ctx: &RequestContext,
+        _mission_id: Option<&MissionId>,
+        _task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<SequentialTaskRunRecord>> {
+        Err(AppError::Configuration {
+            message: "mvp operation list_sequential_task_runs not implemented".to_string(),
+        })
+    }
+    fn get_sequential_task_run(
+        &self,
+        _ctx: &RequestContext,
+        _exec_id: &SequentialExecId,
+    ) -> AppResult<SequentialTaskRunRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation get_sequential_task_run not implemented".to_string(),
+        })
+    }
+
+    // Personal MVP: Real Process Runner (Agent CLI & Project Test Runner)
+    fn run_agent_process(
+        &self,
+        _ctx: &RequestContext,
+        _req: RunProcessRequest,
+    ) -> AppResult<ProcessExecutionRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation run_agent_process not implemented".to_string(),
+        })
+    }
+    fn run_test_command(
+        &self,
+        _ctx: &RequestContext,
+        _req: RunProcessRequest,
+    ) -> AppResult<ProcessExecutionRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation run_test_command not implemented".to_string(),
+        })
+    }
+    fn list_process_executions(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: Option<&ProjectId>,
+        _mission_id: Option<&MissionId>,
+        _task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<ProcessExecutionRecord>> {
+        Err(AppError::Configuration {
+            message: "mvp operation list_process_executions not implemented".to_string(),
+        })
+    }
+    fn get_process_execution(
+        &self,
+        _ctx: &RequestContext,
+        _proc_id: &ProcessExecutionId,
+    ) -> AppResult<ProcessExecutionRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation get_process_execution not implemented".to_string(),
+        })
+    }
+
+    // Personal MVP: Git Adapter (inspect / status / diff / stage / commit approval / local commit; no push)
+    fn git_inspect_repo(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: &ProjectId,
+    ) -> AppResult<GitRepoInfo> {
+        Err(AppError::Configuration {
+            message: "mvp operation git_inspect_repo not implemented".to_string(),
+        })
+    }
+    fn git_status(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: &ProjectId,
+    ) -> AppResult<GitStatusReport> {
+        Err(AppError::Configuration {
+            message: "mvp operation git_status not implemented".to_string(),
+        })
+    }
+    fn git_diff(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: &ProjectId,
+        _staged: bool,
+        _files: Vec<String>,
+    ) -> AppResult<GitDiffReport> {
+        Err(AppError::Configuration {
+            message: "mvp operation git_diff not implemented".to_string(),
+        })
+    }
+    fn git_stage_files(
+        &self,
+        _ctx: &RequestContext,
+        _req: GitStageFilesInput,
+    ) -> AppResult<(GitStatusReport, GitDiffReport)> {
+        Err(AppError::Configuration {
+            message: "mvp operation git_stage_files not implemented".to_string(),
+        })
+    }
+    fn request_git_commit_approval(
+        &self,
+        _ctx: &RequestContext,
+        _req: RequestGitCommitApprovalInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation request_git_commit_approval not implemented".to_string(),
+        })
+    }
+    fn execute_approved_git_commit(
+        &self,
+        _ctx: &RequestContext,
+        _req: ExecuteApprovedGitCommitInput,
+    ) -> AppResult<GitCommitRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation execute_approved_git_commit not implemented".to_string(),
+        })
+    }
+    fn list_git_commits(
+        &self,
+        _ctx: &RequestContext,
+        _project_id: &ProjectId,
+    ) -> AppResult<Vec<GitCommitRecord>> {
+        Err(AppError::Configuration {
+            message: "mvp operation list_git_commits not implemented".to_string(),
+        })
+    }
+
+    // Personal MVP: Daemon Async Jobs
+    fn start_async_job(
+        &self,
+        _ctx: &RequestContext,
+        _req: StartAsyncJobInput,
+    ) -> AppResult<AsyncJobRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation start_async_job not implemented".to_string(),
+        })
+    }
+    fn get_async_job(
+        &self,
+        _ctx: &RequestContext,
+        _job_id: &AsyncJobId,
+    ) -> AppResult<AsyncJobRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation get_async_job not implemented".to_string(),
+        })
+    }
+    fn list_async_jobs(
+        &self,
+        _ctx: &RequestContext,
+        _mission_id: Option<&MissionId>,
+    ) -> AppResult<Vec<AsyncJobRecord>> {
+        Err(AppError::Configuration {
+            message: "mvp operation list_async_jobs not implemented".to_string(),
+        })
+    }
+    fn read_async_job_output(
+        &self,
+        _ctx: &RequestContext,
+        _job_id: &AsyncJobId,
+    ) -> AppResult<AsyncJobOutputView> {
+        Err(AppError::Configuration {
+            message: "mvp operation read_async_job_output not implemented".to_string(),
+        })
+    }
+    fn cancel_async_job(
+        &self,
+        _ctx: &RequestContext,
+        _job_id: &AsyncJobId,
+    ) -> AppResult<AsyncJobRecord> {
+        Err(AppError::Configuration {
+            message: "mvp operation cancel_async_job not implemented".to_string(),
+        })
+    }
 }
 
 /// Shared Application composition service wired by CLI and Desktop composition roots.
@@ -417,8 +680,12 @@ pub struct PlatformApp {
     pub(crate) validator: Arc<dyn ValidatorPort>,
     pub(crate) tool_executor: Option<Arc<dyn ToolExecutorPort>>,
     pub(crate) agent_provider: Option<Arc<dyn AgentProviderPort>>,
-    product_version: String,
-    execution_mode: String,
+    pub(crate) process_executor: Option<Arc<dyn ProcessExecutorPort>>,
+    pub(crate) git_port: Option<Arc<dyn GitPort>>,
+    pub(crate) active_agent_exec: Arc<AtomicBool>,
+    pub(crate) active_job_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    pub(crate) product_version: String,
+    pub(crate) execution_mode: String,
 }
 
 impl PlatformApp {
@@ -429,6 +696,10 @@ impl PlatformApp {
             validator: Arc::new(AuthoritativeHarnessValidator::new()),
             tool_executor: None,
             agent_provider: None,
+            process_executor: None,
+            git_port: None,
+            active_agent_exec: Arc::new(AtomicBool::new(false)),
+            active_job_cancels: Arc::new(Mutex::new(BTreeMap::new())),
             product_version: env!("CARGO_PKG_VERSION").to_string(),
             execution_mode: "EmbeddedLibrary (Hybrid Seam Ready)".to_string(),
         }
@@ -448,9 +719,24 @@ impl PlatformApp {
             validator: Arc::new(AuthoritativeHarnessValidator::new()),
             tool_executor: Some(tool_executor),
             agent_provider: Some(agent_provider),
+            process_executor: None,
+            git_port: None,
+            active_agent_exec: Arc::new(AtomicBool::new(false)),
+            active_job_cancels: Arc::new(Mutex::new(BTreeMap::new())),
             product_version: env!("CARGO_PKG_VERSION").to_string(),
             execution_mode: "EmbeddedLibrary (Hybrid Seam Ready)".to_string(),
         }
+    }
+
+    /// Attaches real local supervised process execution and Git ports for Personal MVP workflows.
+    pub fn with_mvp_adapters(
+        mut self,
+        process_executor: Arc<dyn ProcessExecutorPort>,
+        git_port: Arc<dyn GitPort>,
+    ) -> Self {
+        self.process_executor = Some(process_executor);
+        self.git_port = Some(git_port);
+        self
     }
 
     pub fn with_execution_mode(mut self, execution_mode: impl Into<String>) -> Self {
@@ -482,6 +768,10 @@ impl PlatformApp {
             validator: Arc::new(AuthoritativeHarnessValidator::new()),
             tool_executor: None,
             agent_provider: None,
+            process_executor: None,
+            git_port: None,
+            active_agent_exec: Arc::new(AtomicBool::new(false)),
+            active_job_cancels: Arc::new(Mutex::new(BTreeMap::new())),
             product_version: version.into(),
             execution_mode: "EmbeddedLibrary (Hybrid Seam Ready)".to_string(),
         }
@@ -1544,6 +1834,9 @@ impl PlatformApi for PlatformApp {
             now_utc,
         })?;
         rec.root_available = true;
+        if self.has_v5_mvp_schema() {
+            let _ = self.ensure_project_execution_config_impl(&rec)?;
+        }
 
         self.record_audit(
             ctx,
@@ -3490,5 +3783,223 @@ impl PlatformApi for PlatformApp {
         task_id: &TaskId,
     ) -> AppResult<RetrySafetyInspection> {
         self.inspect_retry_safety_impl(ctx, task_id)
+    }
+
+    fn onboard_project_harness(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<HarnessOnboardingReport> {
+        self.onboard_project_harness_impl(ctx, project_id)
+    }
+
+    fn select_active_project(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.select_active_project_impl(ctx, project_id)
+    }
+
+    fn get_active_project(&self, ctx: &RequestContext) -> AppResult<Option<ProjectRecord>> {
+        self.get_active_project_impl(ctx)
+    }
+
+    fn get_project_execution_config(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.get_project_execution_config_impl(ctx, project_id)
+    }
+
+    fn update_project_execution_config(
+        &self,
+        ctx: &RequestContext,
+        req: UpdateProjectExecutionConfigInput,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.update_project_execution_config_impl(ctx, req)
+    }
+
+    fn list_source_approvals(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+        mission_id: Option<&MissionId>,
+    ) -> AppResult<Vec<SourceApprovalRecord>> {
+        self.list_source_approvals_impl(ctx, project_id, mission_id)
+    }
+
+    fn get_source_approval(
+        &self,
+        ctx: &RequestContext,
+        approval_id: &str,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.get_source_approval_impl(ctx, approval_id)
+    }
+
+    fn approve_source_operation(
+        &self,
+        ctx: &RequestContext,
+        req: ApproveSourceOperationInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.approve_source_operation_impl(ctx, req)
+    }
+
+    fn deny_source_operation(
+        &self,
+        ctx: &RequestContext,
+        req: DenySourceOperationInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.deny_source_operation_impl(ctx, req)
+    }
+
+    fn list_sequential_task_runs(
+        &self,
+        ctx: &RequestContext,
+        mission_id: Option<&MissionId>,
+        task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<SequentialTaskRunRecord>> {
+        self.list_sequential_task_runs_impl(ctx, mission_id, task_id)
+    }
+
+    fn get_sequential_task_run(
+        &self,
+        ctx: &RequestContext,
+        exec_id: &SequentialExecId,
+    ) -> AppResult<SequentialTaskRunRecord> {
+        self.get_sequential_task_run_impl(ctx, exec_id)
+    }
+
+    fn run_agent_process(
+        &self,
+        ctx: &RequestContext,
+        req: RunProcessRequest,
+    ) -> AppResult<ProcessExecutionRecord> {
+        self.run_agent_process_impl(ctx, req, Arc::new(AtomicBool::new(false)), None)
+    }
+
+    fn run_test_command(
+        &self,
+        ctx: &RequestContext,
+        req: RunProcessRequest,
+    ) -> AppResult<ProcessExecutionRecord> {
+        self.run_test_command_impl(ctx, req, Arc::new(AtomicBool::new(false)), None)
+    }
+
+    fn list_process_executions(
+        &self,
+        ctx: &RequestContext,
+        project_id: Option<&ProjectId>,
+        mission_id: Option<&MissionId>,
+        task_id: Option<&TaskId>,
+    ) -> AppResult<Vec<ProcessExecutionRecord>> {
+        self.list_process_executions_impl(ctx, project_id, mission_id, task_id)
+    }
+
+    fn get_process_execution(
+        &self,
+        ctx: &RequestContext,
+        proc_id: &ProcessExecutionId,
+    ) -> AppResult<ProcessExecutionRecord> {
+        self.get_process_execution_impl(ctx, proc_id)
+    }
+
+    fn git_inspect_repo(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<GitRepoInfo> {
+        self.git_inspect_repo_impl(ctx, project_id)
+    }
+
+    fn git_status(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<GitStatusReport> {
+        self.git_status_impl(ctx, project_id)
+    }
+
+    fn git_diff(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+        staged: bool,
+        files: Vec<String>,
+    ) -> AppResult<GitDiffReport> {
+        self.git_diff_impl(ctx, project_id, staged, files)
+    }
+
+    fn git_stage_files(
+        &self,
+        ctx: &RequestContext,
+        req: GitStageFilesInput,
+    ) -> AppResult<(GitStatusReport, GitDiffReport)> {
+        self.git_stage_files_impl(ctx, req)
+    }
+
+    fn request_git_commit_approval(
+        &self,
+        ctx: &RequestContext,
+        req: RequestGitCommitApprovalInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.request_git_commit_approval_impl(ctx, req)
+    }
+
+    fn execute_approved_git_commit(
+        &self,
+        ctx: &RequestContext,
+        req: ExecuteApprovedGitCommitInput,
+    ) -> AppResult<GitCommitRecord> {
+        self.execute_approved_git_commit_impl(ctx, req)
+    }
+
+    fn list_git_commits(
+        &self,
+        ctx: &RequestContext,
+        project_id: &ProjectId,
+    ) -> AppResult<Vec<GitCommitRecord>> {
+        self.list_git_commits_impl(ctx, project_id)
+    }
+
+    fn start_async_job(
+        &self,
+        ctx: &RequestContext,
+        req: StartAsyncJobInput,
+    ) -> AppResult<AsyncJobRecord> {
+        self.start_async_job_impl(ctx, req)
+    }
+
+    fn get_async_job(
+        &self,
+        ctx: &RequestContext,
+        job_id: &AsyncJobId,
+    ) -> AppResult<AsyncJobRecord> {
+        self.get_async_job_impl(ctx, job_id)
+    }
+
+    fn list_async_jobs(
+        &self,
+        ctx: &RequestContext,
+        mission_id: Option<&MissionId>,
+    ) -> AppResult<Vec<AsyncJobRecord>> {
+        self.list_async_jobs_impl(ctx, mission_id)
+    }
+
+    fn read_async_job_output(
+        &self,
+        ctx: &RequestContext,
+        job_id: &AsyncJobId,
+    ) -> AppResult<AsyncJobOutputView> {
+        self.read_async_job_output_impl(ctx, job_id)
+    }
+
+    fn cancel_async_job(
+        &self,
+        ctx: &RequestContext,
+        job_id: &AsyncJobId,
+    ) -> AppResult<AsyncJobRecord> {
+        self.cancel_async_job_impl(ctx, job_id)
     }
 }

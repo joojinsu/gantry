@@ -1,5 +1,7 @@
 # Engineering Platform — Legacy Design Reuse & Implementation Roadmap
 
+> **Product Direction Update (2026-12-07):** Per [PRODUCT_DIRECTION.md](../PRODUCT_DIRECTION.md) and [ADR-0011](../decisions/ADR-0011-personal-mvp-sequential-loop-and-harness-onboarding.md), Gantry's active default execution model is **sequential Task execution with mandatory Harness governance**, without requiring Graph Runtime or DAG definitions. Graph Runtime remains preserved as an isolated optional/legacy capability rather than the default next product milestone. Historical Mission 00 records below are kept intact.
+
 - Document ID: EP-ARCH-008
 - Mission: MISSION-00
 - Status: BASELINE (APPROVED)

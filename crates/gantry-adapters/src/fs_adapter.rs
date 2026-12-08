@@ -8,7 +8,7 @@ use gantry_app::{
     AppError, AppResult, CanonicalProjectRoot, FsApplyOperation, FsRollbackOperation,
     FsRollbackOutcome, HarnessFsPort,
 };
-use gantry_domain::ChangeOperationKind;
+use gantry_domain::{ChangeOperationKind, HarnessOnboardingAction};
 use gantry_harness::{
     is_forbidden_relative_path, normalize_project_relative_path, sha256_bytes, HarnessSourceFile,
     HARNESS_ROOT_DIR, INTERNAL_BACKUP_DIR, INTERNAL_STAGING_DIR, MAX_ARTIFACT_FILE_BYTES,
@@ -693,6 +693,129 @@ impl HarnessFsPort for LocalFilesystemAdapter {
                 Ok(FsRollbackOutcome::RolledBack)
             }
         }
+    }
+
+    fn write_bootstrap_harness_files(
+        &self,
+        root_path: &str,
+        project_name: &str,
+        adapter_profile: &str,
+    ) -> AppResult<(HarnessOnboardingAction, Vec<String>)> {
+        let root = Path::new(root_path);
+        let gantry_dir = root.join(".gantry");
+
+        // Never overwrite or reset pre-existing `.gantry` metadata.
+        match fs::symlink_metadata(&gantry_dir) {
+            Ok(meta) => {
+                if Self::is_symlink_or_reparse(&meta) {
+                    return Err(AppError::PolicyViolation {
+                        rule: "SYMLINK_REPARSE_ESCAPE".to_string(),
+                        message: format!(
+                            "refusing onboarding through symlink or reparse '.gantry' directory in '{}'",
+                            root.display()
+                        ),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(AppError::Conflict {
+                        kind: "INVALID_GANTRY_ENTRY".to_string(),
+                        message: format!(
+                            "'.gantry' exists in '{}' as a non-directory entry",
+                            root.display()
+                        ),
+                    });
+                }
+                return Ok((HarnessOnboardingAction::AdoptedExisting, Vec::new()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(AppError::Filesystem {
+                    operation: "check_bootstrap_harness".to_string(),
+                    message: err.to_string(),
+                });
+            }
+        }
+
+        let safe_id = project_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let manifest_id = if safe_id.is_empty() {
+            "gantry-project".to_string()
+        } else {
+            format!("{safe_id}-harness")
+        };
+        let manifest_name = if project_name.trim().is_empty() {
+            "Gantry Project"
+        } else {
+            project_name.trim()
+        };
+        let profile = if adapter_profile.trim().is_empty() {
+            "generic"
+        } else {
+            adapter_profile.trim()
+        };
+
+        let manifest_toml = format!(
+            "schema_version = 1\nid = \"{manifest_id}\"\nname = \"{}\"\nversion = \"1.0.0\"\nadapter_profile = \"{profile}\"\nprotected_paths = [\".gantry/harness.toml\", \".gantry/policies/**\"]\nsecret_refs = []\n",
+            manifest_name.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let policy_toml = "\
+schema_version = 1
+id = \"core-policy\"
+version = \"1.0.0\"
+
+[[path_rules]]
+pattern = \".gantry/policies/**\"
+level = \"Protected\"
+rationale = \"Policies require explicit approval\"
+
+[approval]
+require_explicit_gate_for_ai = true
+require_explicit_gate_for_protected = true
+allow_self_approval = false
+approval_ttl_minutes = 60
+";
+        let validator_toml = "\
+schema_version = 1
+id = \"schema-check\"
+version = \"1.0.0\"
+kind = \"schema_check\"
+enabled = true
+";
+
+        fs::create_dir_all(gantry_dir.join("policies")).map_err(|err| AppError::Filesystem {
+            operation: "create_bootstrap_policies_dir".to_string(),
+            message: err.to_string(),
+        })?;
+        fs::create_dir_all(gantry_dir.join("validators")).map_err(|err| AppError::Filesystem {
+            operation: "create_bootstrap_validators_dir".to_string(),
+            message: err.to_string(),
+        })?;
+
+        let files = [
+            (".gantry/harness.toml", manifest_toml.as_bytes()),
+            (".gantry/policies/default.toml", policy_toml.as_bytes()),
+            (".gantry/validators/default.toml", validator_toml.as_bytes()),
+        ];
+        let mut created = Vec::with_capacity(files.len());
+        for (rel, bytes) in files {
+            let dest = root.join(rel);
+            let tmp = dest.with_extension("gantry-init-tmp");
+            Self::write_and_sync(&tmp, bytes)?;
+            Self::atomic_replace_file(&tmp, &dest)?;
+            created.push(rel.to_string());
+        }
+
+        Ok((HarnessOnboardingAction::InitializedNew, created))
     }
 }
 

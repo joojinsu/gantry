@@ -40,7 +40,7 @@ fn fresh_migration_creates_all_20_canonical_tables_and_enables_wal_and_fk() {
     assert!(status.foreign_keys_enabled);
     assert!(status.quick_check_ok);
     assert_eq!(status.busy_timeout_ms, 5000);
-    assert_eq!(status.applied_migrations.len(), 4);
+    assert_eq!(status.applied_migrations.len(), 5);
     assert_eq!(status.applied_migrations[0].version, 1);
     assert_eq!(status.applied_migrations[0].name, "0001_initial_schema");
     assert_eq!(status.applied_migrations[1].version, 2);
@@ -57,6 +57,11 @@ fn fresh_migration_creates_all_20_canonical_tables_and_enables_wal_and_fk() {
     assert_eq!(
         status.applied_migrations[3].name,
         "0004_mission_04_engineering_loop"
+    );
+    assert_eq!(status.applied_migrations[4].version, 5);
+    assert_eq!(
+        status.applied_migrations[4].name,
+        "0005_personal_mvp_sequential_loop"
     );
 
     // Verify every fresh connection enforces PRAGMA foreign_keys = ON.
@@ -98,7 +103,7 @@ fn reopening_migrated_database_is_idempotent_and_does_not_reapply_migrations() {
     .expect("reopen & migrate");
 
     let second_status = reopened.get_storage_status().expect("second status");
-    assert_eq!(second_status.applied_migrations.len(), 4);
+    assert_eq!(second_status.applied_migrations.len(), 5);
     assert_eq!(
         second_status.applied_migrations[0].applied_at,
         first_applied_at

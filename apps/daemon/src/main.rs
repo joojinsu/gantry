@@ -6,7 +6,8 @@ use std::sync::Arc;
 use clap::{Parser, ValueEnum};
 use gantry_adapters::{
     current_process_started_at_unix_ms, BuiltinToolExecutor, LocalFilesystemAdapter,
-    MockAgentProvider, ProfileIdentity, WindowsOsSingletonAdapter,
+    LocalGitAdapter, LocalProcessExecutor, MockAgentProvider, ProfileIdentity,
+    WindowsOsSingletonAdapter,
 };
 use gantry_app::daemon::{project_safe_error, ExternalStopSignal, SeedRuntimeFn};
 use gantry_app::{
@@ -220,6 +221,10 @@ fn run_daemon(args: DaemonCliArgs) -> u8 {
                 Arc::new(LocalFilesystemAdapter::new()),
                 Arc::new(BuiltinToolExecutor::new()),
                 Arc::new(MockAgentProvider::new()),
+            )
+            .with_mvp_adapters(
+                Arc::new(LocalProcessExecutor::new()),
+                Arc::new(LocalGitAdapter::new()),
             )
             .with_execution_mode("LocalEngineDaemon (Windows Named Pipe IPC)"),
         );

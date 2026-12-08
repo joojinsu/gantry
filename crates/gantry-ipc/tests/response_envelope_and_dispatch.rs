@@ -4,27 +4,32 @@ use std::sync::{Arc, Mutex};
 use gantry_app::daemon::DaemonStatusSnapshot;
 use gantry_app::daemon::ShutdownPhase;
 use gantry_app::{
-    ActorRef, AppError, AppResult, ApplyStatusSummary, ApprovalRequestRecord, AuditEventRecord,
+    ActorRef, AppError, AppResult, ApplyStatusSummary, ApprovalRequestRecord,
+    ApproveSourceOperationInput, AsyncJobOutputView, AsyncJobRecord, AuditEventRecord,
     BindTaskGraphInput, ChangePlanDiff, ChangeRequestDetail, ChangeRequestSummary,
     CreateChangeRequestInput, CreateMissionInput, CreateRollbackRequestInput, CreateTaskInput,
-    DaemonControlHandle, DaemonMode, DaemonState, DenyApprovalCommand, EventPollResult,
-    GrantApprovalCommand, GraphDefinitionDetail, GraphDefinitionSummary, GraphRecoveryInspection,
-    GraphRunDetail, GraphRunSummary, GraphValidationResult, HarnessArtifactDetail,
-    HarnessArtifactSummary, HarnessOverview, HarnessScanResult, HarnessSnapshotSummary,
-    HarnessValidationResult, LoopEvaluationRecord, LoopStatusSummary, MissionDetail,
-    MissionPlanValidationResult, MissionRecoveryInspection, MissionSummary, PlatformApi,
-    PlatformInfo, ProjectRecord, ProviderCapabilities, ProviderKind, ProviderProfileRecord,
-    ProviderValidationResult, RecoveryInspection, RegisterProjectRequest,
+    DaemonControlHandle, DaemonMode, DaemonState, DenyApprovalCommand, DenySourceOperationInput,
+    EventPollResult, ExecuteApprovedGitCommitInput, GitCommitRecord, GitDiffReport, GitRepoInfo,
+    GitStageFilesInput, GitStatusReport, GrantApprovalCommand, GraphDefinitionDetail,
+    GraphDefinitionSummary, GraphRecoveryInspection, GraphRunDetail, GraphRunSummary,
+    GraphValidationResult, HarnessArtifactDetail, HarnessArtifactSummary, HarnessOnboardingReport,
+    HarnessOverview, HarnessScanResult, HarnessSnapshotSummary, HarnessValidationResult,
+    LoopEvaluationRecord, LoopStatusSummary, MissionDetail, MissionPlanValidationResult,
+    MissionRecoveryInspection, MissionSummary, PlatformApi, PlatformInfo, ProcessExecutionRecord,
+    ProjectExecutionConfig, ProjectRecord, ProviderCapabilities, ProviderKind,
+    ProviderProfileRecord, ProviderValidationResult, RecoveryInspection, RegisterProjectRequest,
     RegisterProviderProfileInput, RegisterToolInput, ReorderTasksInput, RequestContext,
-    RequestTaskRetryInput, ResumeGraphRunInput, RetrySafetyInspection, SetChangePlanInput,
-    SetToolAvailabilityInput, ShutdownMode, ShutdownOutcome, SimpleSchema, StartGraphRunInput,
-    StorageStatus, TaskAttemptRecord, TaskRecord, ToolAvailability, ToolRecord,
-    ToolValidationResult, UpdateMissionInput, UpdateProjectMetadataRequest, UpdateTaskInput,
-    ValidateGraphInput,
+    RequestGitCommitApprovalInput, RequestTaskRetryInput, ResumeGraphRunInput,
+    RetrySafetyInspection, SequentialTaskRunRecord, SetChangePlanInput, SetToolAvailabilityInput,
+    ShutdownMode, ShutdownOutcome, SimpleSchema, SourceApprovalRecord, StartAsyncJobInput,
+    StartGraphRunInput, StorageStatus, TaskAttemptRecord, TaskRecord, ToolAvailability, ToolRecord,
+    ToolValidationResult, UpdateMissionInput, UpdateProjectExecutionConfigInput,
+    UpdateProjectMetadataRequest, UpdateTaskInput, ValidateGraphInput,
 };
 use gantry_domain::{
-    ApprovalMode, ChangeOrigin, ChangeRequestId, CorrelationId, GraphRunId, HarnessSnapshotId,
-    MissionId, PlanOrigin, ProjectId, TaskId,
+    ApprovalMode, AsyncJobId, ChangeOrigin, ChangeRequestId, CorrelationId, GraphRunId,
+    HarnessSnapshotId, MissionId, PlanOrigin, ProcessExecutionId, ProjectId, SequentialExecId,
+    TaskId,
 };
 use gantry_ipc::{
     ConnectionTier, IpcActorContext, IpcClientError, IpcClientKind, IpcDispatchPhase,
@@ -586,6 +591,167 @@ impl PlatformApi for StubRecordingApi {
     ) -> AppResult<RetrySafetyInspection> {
         self.record("inspect_retry_safety", ctx)
     }
+    fn onboard_project_harness(
+        &self,
+        ctx: &RequestContext,
+        _: &ProjectId,
+    ) -> AppResult<HarnessOnboardingReport> {
+        self.record("onboard_project_harness", ctx)
+    }
+    fn select_active_project(
+        &self,
+        ctx: &RequestContext,
+        _: &ProjectId,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.record("select_active_project", ctx)
+    }
+    fn get_active_project(&self, ctx: &RequestContext) -> AppResult<Option<ProjectRecord>> {
+        self.record("get_active_project", ctx)
+    }
+    fn get_project_execution_config(
+        &self,
+        ctx: &RequestContext,
+        _: &ProjectId,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.record("get_project_execution_config", ctx)
+    }
+    fn update_project_execution_config(
+        &self,
+        ctx: &RequestContext,
+        _: UpdateProjectExecutionConfigInput,
+    ) -> AppResult<ProjectExecutionConfig> {
+        self.record("update_project_execution_config", ctx)
+    }
+    fn list_source_approvals(
+        &self,
+        ctx: &RequestContext,
+        _: Option<&ProjectId>,
+        _: Option<&MissionId>,
+    ) -> AppResult<Vec<SourceApprovalRecord>> {
+        self.record("list_source_approvals", ctx)
+    }
+    fn get_source_approval(
+        &self,
+        ctx: &RequestContext,
+        _: &str,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.record("get_source_approval", ctx)
+    }
+    fn approve_source_operation(
+        &self,
+        ctx: &RequestContext,
+        _: ApproveSourceOperationInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.record("approve_source_operation", ctx)
+    }
+    fn deny_source_operation(
+        &self,
+        ctx: &RequestContext,
+        _: DenySourceOperationInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.record("deny_source_operation", ctx)
+    }
+    fn list_sequential_task_runs(
+        &self,
+        ctx: &RequestContext,
+        _: Option<&MissionId>,
+        _: Option<&TaskId>,
+    ) -> AppResult<Vec<SequentialTaskRunRecord>> {
+        self.record("list_sequential_task_runs", ctx)
+    }
+    fn get_sequential_task_run(
+        &self,
+        ctx: &RequestContext,
+        _: &SequentialExecId,
+    ) -> AppResult<SequentialTaskRunRecord> {
+        self.record("get_sequential_task_run", ctx)
+    }
+    fn list_process_executions(
+        &self,
+        ctx: &RequestContext,
+        _: Option<&ProjectId>,
+        _: Option<&MissionId>,
+        _: Option<&TaskId>,
+    ) -> AppResult<Vec<ProcessExecutionRecord>> {
+        self.record("list_process_executions", ctx)
+    }
+    fn get_process_execution(
+        &self,
+        ctx: &RequestContext,
+        _: &ProcessExecutionId,
+    ) -> AppResult<ProcessExecutionRecord> {
+        self.record("get_process_execution", ctx)
+    }
+    fn git_inspect_repo(&self, ctx: &RequestContext, _: &ProjectId) -> AppResult<GitRepoInfo> {
+        self.record("git_inspect_repo", ctx)
+    }
+    fn git_status(&self, ctx: &RequestContext, _: &ProjectId) -> AppResult<GitStatusReport> {
+        self.record("git_status", ctx)
+    }
+    fn git_diff(
+        &self,
+        ctx: &RequestContext,
+        _: &ProjectId,
+        _: bool,
+        _: Vec<String>,
+    ) -> AppResult<GitDiffReport> {
+        self.record("git_diff", ctx)
+    }
+    fn git_stage_files(
+        &self,
+        ctx: &RequestContext,
+        _: GitStageFilesInput,
+    ) -> AppResult<(GitStatusReport, GitDiffReport)> {
+        self.record("git_stage_files", ctx)
+    }
+    fn request_git_commit_approval(
+        &self,
+        ctx: &RequestContext,
+        _: RequestGitCommitApprovalInput,
+    ) -> AppResult<SourceApprovalRecord> {
+        self.record("request_git_commit_approval", ctx)
+    }
+    fn execute_approved_git_commit(
+        &self,
+        ctx: &RequestContext,
+        _: ExecuteApprovedGitCommitInput,
+    ) -> AppResult<GitCommitRecord> {
+        self.record("execute_approved_git_commit", ctx)
+    }
+    fn list_git_commits(
+        &self,
+        ctx: &RequestContext,
+        _: &ProjectId,
+    ) -> AppResult<Vec<GitCommitRecord>> {
+        self.record("list_git_commits", ctx)
+    }
+    fn start_async_job(
+        &self,
+        ctx: &RequestContext,
+        _: StartAsyncJobInput,
+    ) -> AppResult<AsyncJobRecord> {
+        self.record("start_async_job", ctx)
+    }
+    fn get_async_job(&self, ctx: &RequestContext, _: &AsyncJobId) -> AppResult<AsyncJobRecord> {
+        self.record("get_async_job", ctx)
+    }
+    fn list_async_jobs(
+        &self,
+        ctx: &RequestContext,
+        _: Option<&MissionId>,
+    ) -> AppResult<Vec<AsyncJobRecord>> {
+        self.record("list_async_jobs", ctx)
+    }
+    fn read_async_job_output(
+        &self,
+        ctx: &RequestContext,
+        _: &AsyncJobId,
+    ) -> AppResult<AsyncJobOutputView> {
+        self.record("read_async_job_output", ctx)
+    }
+    fn cancel_async_job(&self, ctx: &RequestContext, _: &AsyncJobId) -> AppResult<AsyncJobRecord> {
+        self.record("cancel_async_job", ctx)
+    }
 }
 
 fn sample_payload_for_unary(op: IpcOperation) -> serde_json::Value {
@@ -803,6 +969,86 @@ fn sample_payload_for_unary(op: IpcOperation) -> serde_json::Value {
         })
         .unwrap(),
         IpcOperation::EngineShutdown => serde_json::json!({ "mode": "refuse_if_busy" }),
+        IpcOperation::GetActiveProject => serde_json::json!({}),
+        IpcOperation::OnboardProjectHarness
+        | IpcOperation::SelectActiveProject
+        | IpcOperation::GetProjectExecutionConfig
+        | IpcOperation::GitInspectRepo
+        | IpcOperation::GitStatus
+        | IpcOperation::ListGitCommits => serde_json::json!({ "project_id": pid }),
+        IpcOperation::UpdateProjectExecutionConfig => {
+            serde_json::to_value(UpdateProjectExecutionConfigInput {
+                project_id: pid,
+                agent_executable: Some("agy".into()),
+                agent_args: None,
+                agent_timeout_secs: None,
+                test_executable: None,
+                test_args: None,
+                test_timeout_secs: None,
+                allow_self_approval: None,
+            })
+            .unwrap()
+        }
+        IpcOperation::ListSourceApprovals => serde_json::json!({ "project_id": pid }),
+        IpcOperation::GetSourceApproval => serde_json::json!({ "approval_id": "sap_1" }),
+        IpcOperation::ApproveSourceOperation => serde_json::to_value(ApproveSourceOperationInput {
+            approval_id: "sap_1".into(),
+            expected_digest: "sha256:x".into(),
+            rationale: "ok".into(),
+        })
+        .unwrap(),
+        IpcOperation::DenySourceOperation => serde_json::to_value(DenySourceOperationInput {
+            approval_id: "sap_1".into(),
+            rationale: "no".into(),
+        })
+        .unwrap(),
+        IpcOperation::ListSequentialTaskRuns => serde_json::json!({ "mission_id": msn }),
+        IpcOperation::GetSequentialTaskRun => {
+            serde_json::json!({ "exec_id": SequentialExecId::new() })
+        }
+        IpcOperation::ListProcessExecutions => serde_json::json!({ "project_id": pid }),
+        IpcOperation::GetProcessExecution => {
+            serde_json::json!({ "proc_id": ProcessExecutionId::new() })
+        }
+        IpcOperation::GitDiff => {
+            serde_json::json!({ "project_id": pid, "staged": false, "files": [] })
+        }
+        IpcOperation::GitStageFiles => serde_json::to_value(GitStageFilesInput {
+            project_id: pid,
+            files: vec!["src/lib.rs".into()],
+        })
+        .unwrap(),
+        IpcOperation::RequestGitCommitApproval => {
+            serde_json::to_value(RequestGitCommitApprovalInput {
+                project_id: pid,
+                mission_id: Some(msn),
+                task_id: Some(tsk),
+                exec_id: None,
+                selected_files: vec!["src/lib.rs".into()],
+                commit_message: "feat: demo".into(),
+            })
+            .unwrap()
+        }
+        IpcOperation::ExecuteApprovedGitCommit => {
+            serde_json::to_value(ExecuteApprovedGitCommitInput {
+                project_id: pid,
+                approval_id: "sap_1".into(),
+                commit_message: "feat: demo".into(),
+            })
+            .unwrap()
+        }
+        IpcOperation::StartAsyncJob => serde_json::to_value(StartAsyncJobInput {
+            project_id: Some(pid),
+            mission_id: Some(msn.clone()),
+            task_id: Some(tsk),
+            operation: "start_mission".into(),
+            params_json: serde_json::json!({ "mission_id": msn }),
+        })
+        .unwrap(),
+        IpcOperation::ListAsyncJobs => serde_json::json!({ "mission_id": msn }),
+        IpcOperation::GetAsyncJob
+        | IpcOperation::ReadAsyncJobOutput
+        | IpcOperation::CancelAsyncJob => serde_json::json!({ "job_id": AsyncJobId::new() }),
     }
 }
 
@@ -906,7 +1152,7 @@ fn dispatcher_covers_all_63_unary_plus_8_excluded_plus_2_deferred_and_anti_spoof
             other => panic!("unexpected error for {}: {other:?}", op.as_str()),
         }
     }
-    assert_eq!(seen.len(), 63);
+    assert_eq!(seen.len(), 88);
 
     // Control ops + Excluded + Deferred + Unknown + Anti-Spoofing + ControlPlaneOnly gate
     let adm = ServerAdmissionController::new();

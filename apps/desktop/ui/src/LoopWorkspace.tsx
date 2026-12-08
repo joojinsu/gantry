@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatBackendError, type GantryApiClient } from './api';
 import type {
+  AsyncJobRecord,
   EventEnvelope,
+  GitCommitRecord,
+  GitDiffReport,
+  GitStatusReport,
   GraphDefinitionSummary,
   LoopStatusSummary,
   MissionDetail,
   MissionRecoveryCandidate,
   MissionSummary,
+  ProcessExecutionRecord,
   ProjectRecord,
+  SequentialTaskRunRecord,
+  SourceApprovalRecord,
 } from './types';
 
 interface LoopWorkspaceProps {
@@ -67,6 +74,19 @@ export function LoopWorkspace({
   const [retryRationale, setRetryRationale] = useState('Safe retry authorized by operator');
   const [planValidationMsg, setPlanValidationMsg] = useState<string | null>(null);
 
+  // Personal MVP: Sequential runs, Approvals, Processes, Jobs & Git Review
+  const [sourceApprovals, setSourceApprovals] = useState<SourceApprovalRecord[]>([]);
+  const [sequentialRuns, setSequentialRuns] = useState<SequentialTaskRunRecord[]>([]);
+  const [processExecs, setProcessExecs] = useState<ProcessExecutionRecord[]>([]);
+  const [asyncJobs, setAsyncJobs] = useState<AsyncJobRecord[]>([]);
+  const [gitStatusReport, setGitStatusReport] = useState<GitStatusReport | null>(null);
+  const [gitDiffReport, setGitDiffReport] = useState<GitDiffReport | null>(null);
+  const [gitDiffStaged, setGitDiffStaged] = useState<boolean>(false);
+  const [gitSelectedFiles, setGitSelectedFiles] = useState<string[]>([]);
+  const [gitCommitMsg, setGitCommitMsg] = useState('');
+  const [gitCommits, setGitCommits] = useState<GitCommitRecord[]>([]);
+  const [approvalRationale, setApprovalRationale] = useState('Reviewed source operation in Desktop');
+
   const projectId = selectedProject?.project_id ?? null;
 
   const pollNewEvents = useCallback(
@@ -97,6 +117,42 @@ export function LoopWorkspace({
     [client],
   );
 
+  const loadMvpPanels = useCallback(
+    async (pid: string, mid: string | null) => {
+      try {
+        const [approvals, runs, procs, jobs, gStatus, gDiff, commits] = await Promise.all([
+          client.listSourceApprovals
+            ? client.listSourceApprovals(pid, mid ?? undefined).catch(() => [])
+            : Promise.resolve([]),
+          client.listSequentialTaskRuns && mid
+            ? client.listSequentialTaskRuns(mid).catch(() => [])
+            : Promise.resolve([]),
+          client.listProcessExecutions
+            ? client.listProcessExecutions(pid, mid ?? undefined).catch(() => [])
+            : Promise.resolve([]),
+          client.listAsyncJobs
+            ? client.listAsyncJobs(mid ?? undefined).catch(() => [])
+            : Promise.resolve([]),
+          client.gitStatus ? client.gitStatus(pid).catch(() => null) : Promise.resolve(null),
+          client.gitDiff
+            ? client.gitDiff(pid, gitDiffStaged).catch(() => null)
+            : Promise.resolve(null),
+          client.listGitCommits ? client.listGitCommits(pid).catch(() => []) : Promise.resolve([]),
+        ]);
+        setSourceApprovals(approvals);
+        setSequentialRuns(runs);
+        setProcessExecs(procs);
+        setAsyncJobs(jobs);
+        setGitStatusReport(gStatus);
+        setGitDiffReport(gDiff);
+        setGitCommits(commits);
+      } catch {
+        // Keep panel non-blocking for non-Git or uninitialized projects.
+      }
+    },
+    [client, gitDiffStaged],
+  );
+
   const loadMissionData = useCallback(
     async (mid: string) => {
       if (!client.getMission || !client.getLoopStatus) return;
@@ -112,11 +168,14 @@ export function LoopWorkspace({
             ? prev
             : (st.active_task?.task_id ?? detail.tasks[0]?.task_id ?? null),
         );
+        if (projectId) {
+          await loadMvpPanels(projectId, mid);
+        }
       } catch (err) {
         onError(formatBackendError(err));
       }
     },
-    [client, onError],
+    [client, loadMvpPanels, onError, projectId],
   );
 
   const refreshWorkspace = useCallback(async () => {
@@ -153,6 +212,7 @@ export function LoopWorkspace({
       } else {
         setMissionDetail(null);
         setLoopStatus(null);
+        await loadMvpPanels(projectId, null);
       }
       await pollNewEvents(projectId);
     } catch (err) {
@@ -289,6 +349,67 @@ export function LoopWorkspace({
       onNotice(label);
       setConfirmAction(null);
       await refreshWorkspace();
+      if (projectId) await loadMvpPanels(projectId, selectedMissionId);
+    } catch (err) {
+      onError(formatBackendError(err));
+    }
+  };
+
+  const handleToggleGitFile = (path: string) => {
+    setGitSelectedFiles((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path],
+    );
+  };
+
+  const handleStageSelectedFiles = async () => {
+    if (!projectId || !client.gitStageFiles || gitSelectedFiles.length === 0) return;
+    try {
+      const [st, diff] = await client.gitStageFiles({
+        project_id: projectId,
+        files: gitSelectedFiles,
+      });
+      setGitStatusReport(st);
+      setGitDiffReport(diff);
+      setGitDiffStaged(true);
+      onNotice(`Staged ${gitSelectedFiles.length} file(s); staged digest ${diff.diff_digest.slice(0, 18)}...`);
+    } catch (err) {
+      onError(formatBackendError(err));
+    }
+  };
+
+  const handleRequestCommitApproval = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!projectId || !client.requestGitCommitApproval) return;
+    try {
+      const stagedPaths = (gitStatusReport?.entries ?? [])
+        .filter((entry) => entry.staged)
+        .map((entry) => entry.path);
+      const files = stagedPaths.length > 0 ? stagedPaths : gitSelectedFiles;
+      const rec = await client.requestGitCommitApproval({
+        project_id: projectId,
+        mission_id: selectedMissionId,
+        task_id: selectedTaskId,
+        selected_files: files,
+        commit_message: gitCommitMsg,
+      });
+      onNotice(`Created GitCommit approval ${rec.approval_id}`);
+      await loadMvpPanels(projectId, selectedMissionId);
+    } catch (err) {
+      onError(formatBackendError(err));
+    }
+  };
+
+  const handleExecuteCommit = async (approvalId: string) => {
+    if (!projectId || !client.executeApprovedGitCommit) return;
+    try {
+      const rec = await client.executeApprovedGitCommit({
+        project_id: projectId,
+        approval_id: approvalId,
+        commit_message: gitCommitMsg || 'Approved local commit',
+      });
+      setGitCommitMsg('');
+      onNotice(`Created local commit ${rec.commit_sha} on ${rec.branch_name} (Push Disabled)`);
+      await loadMvpPanels(projectId, selectedMissionId);
     } catch (err) {
       onError(formatBackendError(err));
     }
@@ -680,7 +801,7 @@ export function LoopWorkspace({
             {!isLockedOrder && (
               <>
                 <hr />
-                <h3>Add Task (Pre-Start Only)</h3>
+                <h3>Add Task (Pre-Start · Blank Graph = Sequential Mode)</h3>
                 <form onSubmit={(e) => void handleCreateTask(e)} className="form">
                   <label>
                     Task Title
@@ -700,11 +821,11 @@ export function LoopWorkspace({
                   </label>
                   <div className="grid-2-compact">
                     <label>
-                      Graph Path
+                      Optional Graph Path (Legacy)
                       <input
                         value={taskGraphPath}
                         onChange={(e) => setTaskGraphPath(e.target.value)}
-                        placeholder=".gantry/graphs/work.json"
+                        placeholder="Leave empty for Sequential Mode"
                       />
                     </label>
                     <label>
@@ -813,6 +934,239 @@ export function LoopWorkspace({
                 </li>
               ))}
             </ul>
+          </section>
+        </div>
+      )}
+
+      {(client.listSourceApprovals || client.gitStatus) && (
+        <div className="grid-2">
+          {/* 6A. Source Approvals & Supervised Execution */}
+          <section className="card">
+            <div className="row-between">
+              <h2>6A. Source Approvals &amp; Supervised Processes</h2>
+              <button
+                type="button"
+                onClick={() => projectId && void loadMvpPanels(projectId, selectedMissionId)}
+              >
+                Refresh Runs
+              </button>
+            </div>
+            <label className="small">
+              Approval Rationale
+              <input
+                value={approvalRationale}
+                onChange={(e) => setApprovalRationale(e.target.value)}
+              />
+            </label>
+
+            <h3>Source Approvals ({sourceApprovals.length})</h3>
+            {sourceApprovals.length === 0 ? (
+              <p className="small muted">No pending or decided source approvals.</p>
+            ) : (
+              <ul className="list small">
+                {sourceApprovals.map((ap) => (
+                  <li key={ap.approval_id} className="list-item">
+                    <div>
+                      <span className={statusBadgeClass(ap.status)}>{ap.status}</span>{' '}
+                      <span className="badge">{ap.approval_kind}</span>{' '}
+                      <strong>{ap.summary}</strong>
+                    </div>
+                    <div className="mono muted">
+                      {ap.approval_id} · digest={ap.diff_or_op_digest.slice(0, 18)}... · files=
+                      {ap.selected_files.join(', ') || 'task-scope'}
+                    </div>
+                    {ap.status === 'Pending' && client.approveSourceOperation && client.denySourceOperation && (
+                      <div className="actions-inline">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runMissionAction(`Approved ${ap.approval_id}`, () =>
+                              client.approveSourceOperation!({
+                                approval_id: ap.approval_id,
+                                expected_digest: ap.diff_or_op_digest,
+                                rationale: approvalRationale,
+                              }),
+                            )
+                          }
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runMissionAction(`Denied ${ap.approval_id}`, () =>
+                              client.denySourceOperation!({
+                                approval_id: ap.approval_id,
+                                rationale: approvalRationale,
+                              }),
+                            )
+                          }
+                        >
+                          Deny
+                        </button>
+                      </div>
+                    )}
+                    {ap.status === 'Approved' && ap.approval_kind === 'GitCommit' && client.executeApprovedGitCommit && (
+                      <button
+                        type="button"
+                        onClick={() => void handleExecuteCommit(ap.approval_id)}
+                      >
+                        Execute Local Commit
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <h3>Sequential Task Runs ({sequentialRuns.length})</h3>
+            <ul className="list small">
+              {sequentialRuns.map((sr) => (
+                <li key={sr.exec_id} className="list-item mono">
+                  <span className={statusBadgeClass(sr.status)}>{sr.status}</span> #{sr.attempt_no}{' '}
+                  {sr.exec_id} · agent={sr.agent_exec_id ?? 'none'} · test={sr.test_exec_id ?? 'none'}
+                </li>
+              ))}
+            </ul>
+
+            <h3>Process Executions ({processExecs.length})</h3>
+            <ul className="list small">
+              {processExecs.map((p) => (
+                <li key={p.proc_id} className="list-item">
+                  <div className="mono">
+                    <span className={statusBadgeClass(p.status)}>{p.status}</span> {p.kind} ·{' '}
+                    {p.executable} (exit={p.exit_code ?? 'null'})
+                  </div>
+                  {(p.stdout_redacted || p.stderr_redacted) && (
+                    <pre className="small mono">
+                      {[p.stdout_redacted, p.stderr_redacted].filter(Boolean).join('\n')}
+                    </pre>
+                  )}
+                </li>
+              ))}
+            </ul>
+
+            {asyncJobs.length > 0 && (
+              <>
+                <h3>Daemon Async Jobs ({asyncJobs.length})</h3>
+                <ul className="list small">
+                  {asyncJobs.map((j) => (
+                    <li key={j.job_id} className="list-item mono row-between">
+                      <span>
+                        <span className={statusBadgeClass(j.status)}>{j.status}</span> {j.operation} ·{' '}
+                        {j.job_id}
+                      </span>
+                      {(j.status === 'Queued' || j.status === 'Running') && client.cancelAsyncJob && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runMissionAction(`Cancelled job ${j.job_id}`, () =>
+                              client.cancelAsyncJob!(j.job_id),
+                            )
+                          }
+                        >
+                          Cancel Job
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </section>
+
+          {/* 6B. Git Review & Local Commit (Push Disabled) */}
+          <section className="card">
+            <div className="row-between">
+              <h2>6B. Git Review &amp; Local Commit</h2>
+              <span className="badge badge-warn">Push Disabled (Local Only)</span>
+            </div>
+            {!gitStatusReport || !gitStatusReport.repo.is_git_repo ? (
+              <p className="small muted">
+                Selected project is not a Git repository (Git commit workflow unavailable; Harness &amp; sequential Tasks still run normally).
+              </p>
+            ) : (
+              <div>
+                <p className="small mono">
+                  Branch: <strong>{gitStatusReport.repo.current_branch}</strong> · HEAD:{' '}
+                  {gitStatusReport.repo.head_sha.slice(0, 12)} · entries={gitStatusReport.entries.length}
+                </p>
+
+                <ul className="list small">
+                  {gitStatusReport.entries.map((entry) => (
+                    <li key={entry.path} className="list-item mono">
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={gitSelectedFiles.includes(entry.path)}
+                          onChange={() => handleToggleGitFile(entry.path)}
+                        />{' '}
+                        [{entry.index_status}
+                        {entry.worktree_status}] {entry.path}
+                        {entry.staged ? ' (staged)' : ''}
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+
+                <div className="actions">
+                  <button
+                    type="button"
+                    disabled={gitSelectedFiles.length === 0}
+                    onClick={() => void handleStageSelectedFiles()}
+                  >
+                    Stage Selected Files ({gitSelectedFiles.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !gitDiffStaged;
+                      setGitDiffStaged(next);
+                      if (projectId && client.gitDiff) {
+                        void client.gitDiff(projectId, next).then(setGitDiffReport).catch(() => {});
+                      }
+                    }}
+                  >
+                    Viewing: {gitDiffStaged ? 'Staged Diff' : 'Worktree Diff'}
+                  </button>
+                </div>
+
+                {gitDiffReport && (
+                  <div className="diag-box">
+                    <div className="small mono muted">
+                      diff_digest={gitDiffReport.diff_digest}
+                    </div>
+                    <pre className="small mono">{gitDiffReport.diff_text || '(no diff)'}</pre>
+                  </div>
+                )}
+
+                <form onSubmit={(e) => void handleRequestCommitApproval(e)} className="form">
+                  <label>
+                    Commit Message (requires explicit approval; never pushes)
+                    <input
+                      value={gitCommitMsg}
+                      onChange={(e) => setGitCommitMsg(e.target.value)}
+                      placeholder="feat: implement sequential task changes"
+                      required
+                    />
+                  </label>
+                  <button type="submit">Request Commit Approval</button>
+                </form>
+
+                {gitCommits.length > 0 && (
+                  <>
+                    <h3>Recorded Local Commits ({gitCommits.length})</h3>
+                    <ul className="list small">
+                      {gitCommits.map((c) => (
+                        <li key={c.commit_record_id} className="list-item mono">
+                          {c.branch_name} · {c.commit_sha.slice(0, 12)} · {c.commit_message}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
           </section>
         </div>
       )}

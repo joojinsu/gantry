@@ -11,25 +11,29 @@ const MAX_CLIENT_VERSION_LEN: usize = 64;
 const MAX_CLIENT_ID_LEN: usize = 128;
 const MAX_CAPABILITIES_COUNT: usize = 16;
 
-/// Typed IPC capability supported by B-2.2c Slice 1a (`unary_v1` only).
+/// Typed IPC capabilities supported by the local engine daemon (`unary_v1` + `async_jobs_v1`).
 ///
-/// `event_push_v1` and `async_jobs_v1` are intentionally absent in Slice 1a.
+/// `event_push_v1` remains deferred outside this revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IpcCapability {
     #[serde(rename = "unary_v1")]
     UnaryV1,
+    #[serde(rename = "async_jobs_v1")]
+    AsyncJobsV1,
 }
 
 impl IpcCapability {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UnaryV1 => "unary_v1",
+            Self::AsyncJobsV1 => "async_jobs_v1",
         }
     }
 
     pub fn parse_supported(raw: &str) -> Option<Self> {
         match raw {
             "unary_v1" => Some(Self::UnaryV1),
+            "async_jobs_v1" => Some(Self::AsyncJobsV1),
             _ => None,
         }
     }

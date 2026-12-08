@@ -1,12 +1,12 @@
 # Engineering Platform — Current Project State
 
-- Last Updated: 2026-11-26
-- Current Mission: MISSION-05 (Phase A: Local Engine Daemon & IPC Architecture / ADR Design — APPROVED, AWAITING DOCS COMMIT REVIEW; PHASE B NOT AUTHORIZED)
-- Current Status: MISSION-04 + ADDENDUM 02 & 03 COMMITTED (`bab4e5f` → `origin/master`) / MISSION-05 PHASE A APPROVED (`ADR-0007`~`ADR-0010` `ACCEPTED`, `OQ-M05-01`~`05` RESOLVED — PHASE B IMPLEMENTATION NOT AUTHORIZED OR STARTED)
-- Last Completed Mission: MISSION-04 + Addendum 02 & Addendum 03 (`bab4e5f`, 2026-11-26, PASS); MISSION-05 Phase A Design & Decision Approval (2026-11-26, APPROVED)
-- Next Action: 사용자가 Phase A 동기화 문서 및 Git Diff를 검토한 뒤 Phase A 문서 커밋 여부와 별도 **Mission 05 Phase B 구현 명세/범위/Gate-by-Gate 승인** 진행 여부를 결정한다 (Phase B 구현 미착수)
+- Last Updated: 2026-12-07
+- Official Direction: **Single-user, Local-first AI Engineering Platform (Personal MVP)** — see [PRODUCT_DIRECTION.md](PRODUCT_DIRECTION.md) and [ADR-0011](decisions/ADR-0011-personal-mvp-sequential-loop-and-harness-onboarding.md)
+- Default Execution Model: **Sequential Task Execution via Engineering Loop + Mandatory Harness Governance** (Graph Runtime is optional/legacy, NOT required)
+- Current Work: Personal MVP Integrated Correction on top of Mission 05 (`master` baseline `526569079ef6267608ba4a31170af164f80030a2`)
+- Historical Baseline Note: Mission 00–05 records below are preserved for traceability; historical `Harness → Loop → Graph` framing is superseded for Personal MVP default execution by `PRODUCT_DIRECTION.md` and `ADR-0011`.
 
-## Confirmed Direction (Approved 2026-11-25)
+## Confirmed Direction (Superseded for Personal MVP on 2026-12-07; Original M00 Record Preserved)
 
 - 제품: 통합 Engineering Platform (저장소 루트: `C:\projects_ai\gantry`)
 - 핵심 구조: Project Harness → Engineering Loop → Graph Runtime
@@ -55,7 +55,12 @@
 - **Mission 05 Phase B+ (구현 명세·범위·단계별 승인 대기)**: `REV-05` (`system:engine:singleton` 임대 키 및 `apps/daemon` + Windows Named Pipe IPC 자동 기동·핸드셰이크 — Phase A `ADR-0007`~`ADR-0010` `ACCEPTED`, **구현 미착수**), `RS02-AUDIT-01` 3건(`start_graph_run(task_id=...)`, `resume_graph_run`, `cancel_graph_run`/`deny_approval` 락 정렬, `ADR-0009` §4), `StoragePort::renew_execution_lock`
 - **Mission 06+**: `REV-10` (Part 2: OS Keychain / 전체 Provider Secret 설정 UI — `ADR-0008`에 IPC 비밀 경계만 명시), 선택적 실상용 Provider 어댑터(별도 승인 시), Phase B 범위 외 이연 항목(`--force-stop`, 독립 오프라인 DB 진단 도구), 및 Keyed Non-Idempotent Tool Retry (`ToolExecutor` 종단간 중복 방지 계약 완료 후)
 
-## Open Items
+## Next Product Milestones (Personal MVP Active Track)
+
+- **Default Track (`PRODUCT_DIRECTION.md` / `ADR-0011`):** Ordinary Git repo Harness onboarding → Graph-free sequential Mission/Task execution → supervised local Agent CLI & Test runner → Git status/diff/explicit stage/approved commit (Push disabled) → Daemon IPC Async Jobs & CLI/Desktop client boundary.
+- **Preserved Historical Reference:** Below are the Mission 05 Phase A open items as recorded on `2026-11-26` before Mission 05 Phase B / Slice 1a–2 (`52656907`) and the 2026-12-07 Personal MVP direction correction.
+
+## Historical Open Items (Preserved from 2026-11-26 Snapshot)
 
 - **Mission 05 Phase A 문서 커밋 검토 대기**: `ADR-0007`~`ADR-0010` (`ACCEPTED`), `OQ-M05-01`~`05` 종결 및 Phase A 동기화 문서가 미커밋 워킹 트리 상태(사용자 승인 없이 커밋/푸시/구현 금지)
 - **Phase B 미승인 상태**: Phase B 구현은 별도의 구현 명세, 범위 승인, Gate-by-Gate 실행 승인을 기다림

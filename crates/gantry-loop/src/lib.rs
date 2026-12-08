@@ -240,14 +240,15 @@ mod tests {
     }
 
     #[test]
-    fn mission_planner_orders_tasks_deterministically_and_rejects_unbound_tasks() {
+    fn mission_planner_orders_tasks_deterministically_and_allows_sequential_unbound_tasks() {
         let mid = MissionId::parse("msn_1").unwrap();
         let pid = ProjectId::parse("prj_1").unwrap();
         let hid = HarnessSnapshotId::parse("hsn_1").unwrap();
         let t2 = TaskId::parse("tsk_b").unwrap();
         let t1 = TaskId::parse("tsk_a").unwrap();
 
-        let bad = build_and_validate_mission_plan(
+        // Graph-free sequential Tasks validate cleanly without TASK_GRAPH_NOT_BOUND.
+        let sequential = build_and_validate_mission_plan(
             &mid,
             &pid,
             &hid,
@@ -255,18 +256,37 @@ mod tests {
             &[PlannedTaskSpec {
                 task_id: t1.clone(),
                 seq_no: 1,
-                title: "Unbound".to_string(),
+                title: "Sequential".to_string(),
                 graph_ref: None,
                 graph_digest: None,
                 validator_id: "harness_bundle".to_string(),
                 max_attempts: 1,
             }],
         );
-        assert_eq!(bad.status, ValidationStatus::Fail);
-        assert!(bad
+        assert_eq!(sequential.status, ValidationStatus::Pass);
+        assert!(sequential.diagnostics.is_empty());
+
+        // Partial Graph binding (path without digest) must still fail closed.
+        let partial = build_and_validate_mission_plan(
+            &mid,
+            &pid,
+            &hid,
+            PlanOrigin::Manual,
+            &[PlannedTaskSpec {
+                task_id: t1.clone(),
+                seq_no: 1,
+                title: "Partial".to_string(),
+                graph_ref: Some(".gantry/graphs/partial.json".to_string()),
+                graph_digest: None,
+                validator_id: "harness_bundle".to_string(),
+                max_attempts: 1,
+            }],
+        );
+        assert_eq!(partial.status, ValidationStatus::Fail);
+        assert!(partial
             .diagnostics
             .iter()
-            .any(|d| d.code == "TASK_GRAPH_NOT_BOUND"));
+            .any(|d| d.code == "TASK_GRAPH_DIGEST_MISSING"));
 
         let good = build_and_validate_mission_plan(
             &mid,

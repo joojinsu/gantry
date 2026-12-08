@@ -4,8 +4,8 @@ use chrono::Duration;
 use gantry_domain::{
     ApprovalRequestStatus, CorrelationId, EvaluationId, EvaluationVerdict, GraphRunId,
     GraphRunStatus, HarnessDiagnostic, MissionId, MissionStatus, ProjectId, ProjectStatus,
-    TaskAttemptId, TaskId, TaskStatus, UtcTimestamp, ValidationFileInput, ValidationReportId,
-    ValidationStatus,
+    SequentialTaskRunStatus, TaskAttemptId, TaskId, TaskStatus, UtcTimestamp, ValidationFileInput,
+    ValidationReportId, ValidationStatus,
 };
 use gantry_graph::{canonicalize_json_value, sha256_prefixed, CheckpointPayload};
 use gantry_loop::{
@@ -33,8 +33,8 @@ use crate::loop_dto::{
 };
 use crate::ports::{
     BindTaskGraphRow, IdempotencyCheckOutcome, MissionStatePatch, NewLoopEvaluationRow,
-    NewMissionRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow, StoragePort,
-    TaskAttemptPatch, TaskStatePatch,
+    NewMissionRow, NewRunValidationReportRow, NewTaskAttemptRow, NewTaskRow,
+    SequentialTaskRunPatch, StoragePort, TaskAttemptPatch, TaskStatePatch,
 };
 #[cfg(feature = "test-fault-injection")]
 use crate::ports::{LoopFaultHook, LoopFaultPoint};
@@ -233,7 +233,7 @@ impl PlatformApp {
             })
     }
 
-    fn require_active_available_project(
+    pub(crate) fn require_active_available_project(
         &self,
         project_id: &ProjectId,
         action_label: &str,
@@ -260,7 +260,7 @@ impl PlatformApp {
         Ok(project)
     }
 
-    fn emit_loop_event(
+    pub(crate) fn emit_loop_event(
         &self,
         ctx: &RequestContext,
         project_id: &ProjectId,
@@ -278,7 +278,7 @@ impl PlatformApp {
         );
     }
 
-    fn transition_mission_status(
+    pub(crate) fn transition_mission_status(
         &self,
         ctx: &RequestContext,
         mission: &MissionSummary,
@@ -308,7 +308,7 @@ impl PlatformApp {
         Ok(updated)
     }
 
-    fn transition_task_status(
+    pub(crate) fn transition_task_status(
         &self,
         task: &TaskRecord,
         next: TaskStatus,
@@ -743,12 +743,12 @@ impl PlatformApp {
                 None => self
                     .storage
                     .get_latest_snapshot(&project.project_id)?
-                    .ok_or_else(|| AppError::ValidationFailed {
+                    .ok_or_else(|| AppError::PolicyViolation {
+                        rule: "PROJECT_NOT_ONBOARDED".to_string(),
                         message: format!(
-                            "project {} has no scanned Harness snapshot; run harness scan first",
+                            "PROJECT_NOT_ONBOARDED (HARNESS_ONBOARDING_REQUIRED): project {} has no scanned Harness snapshot; onboard harness first",
                             project.project_id
                         ),
-                        diagnostics: vec![],
                     })?,
             };
             if snapshot.project_id != project.project_id {
@@ -1417,6 +1417,23 @@ impl PlatformApp {
         self.execute_idempotent(ctx, "start_mission", &req_payload, || {
             let mut mission = self.require_mission(mission_id)?;
             self.require_active_available_project(&mission.project_id, "start mission")?;
+            if self
+                .storage
+                .get_snapshot_by_id(&mission.snapshot_id)?
+                .is_none()
+                || self
+                    .storage
+                    .get_latest_snapshot(&mission.project_id)?
+                    .is_none()
+            {
+                return Err(AppError::PolicyViolation {
+                    rule: "PROJECT_NOT_ONBOARDED".to_string(),
+                    message: format!(
+                        "PROJECT_NOT_ONBOARDED: project {} must complete Harness onboarding before starting Mission {}",
+                        mission.project_id, mission.mission_id
+                    ),
+                });
+            }
 
             if mission.status != MissionStatus::Requested {
                 return Err(AppError::Conflict {
@@ -1777,6 +1794,36 @@ impl PlatformApp {
             let next_task = tasks.iter().find(|t| !t.status.is_terminal());
             let Some(task) = next_task.cloned() else {
                 // Every task has reached a terminal state.
+                if matches!(
+                    mission.status,
+                    MissionStatus::Executing | MissionStatus::Validating
+                ) {
+                    let eval_ts = UtcTimestamp::now().to_rfc3339_utc();
+                    mission = self.transition_mission_status(
+                        ctx,
+                        &mission,
+                        MissionStatus::Evaluating,
+                        Some("Evaluating final Mission outcome"),
+                        MissionStatePatch {
+                            mission_id: mission.mission_id.clone(),
+                            expected_version: Some(mission.version),
+                            status: MissionStatus::Evaluating,
+                            plan_hash: None,
+                            plan_frozen_at: None,
+                            retries_used: None,
+                            active_task_id: None,
+                            pause_requested: None,
+                            paused_from_status: None,
+                            blocked_reason: None,
+                            last_error_code: None,
+                            last_error_message: None,
+                            fencing_token: None,
+                            started_at: None,
+                            completed_at: None,
+                            now_utc: eval_ts,
+                        },
+                    )?;
+                }
                 let ts = UtcTimestamp::now().to_rfc3339_utc();
                 let all_completed =
                     !tasks.is_empty() && tasks.iter().all(|t| t.status == TaskStatus::Completed);
@@ -1850,6 +1897,154 @@ impl PlatformApp {
             let remaining_after_this = tasks
                 .iter()
                 .any(|t| t.task_id != task.task_id && !t.status.is_terminal());
+
+            // Personal MVP sequential run gate: handle active Graph-free sequential task runs first.
+            let seq_runs =
+                self.list_sequential_task_runs_if_ready(Some(mission_id), Some(&task.task_id))?;
+            if let Some(active_seq) = seq_runs.into_iter().find(|r| r.is_active) {
+                match active_seq.status {
+                    SequentialTaskRunStatus::Approved => {
+                        let should_continue = self.execute_approved_sequential_run(
+                            ctx,
+                            &mut mission,
+                            &task,
+                            active_seq,
+                            remaining_after_this,
+                            None,
+                            None,
+                        )?;
+                        if !should_continue {
+                            break;
+                        }
+                        continue;
+                    }
+                    SequentialTaskRunStatus::Queued
+                    | SequentialTaskRunStatus::WaitingApproval
+                    | SequentialTaskRunStatus::NeedsIntervention => {
+                        if mission.status != MissionStatus::Blocked {
+                            let ts = UtcTimestamp::now().to_rfc3339_utc();
+                            let reason = format!(
+                                "Sequential Task '{}' execution '{}' is in state {:?}",
+                                task.task_id, active_seq.exec_id, active_seq.status
+                            );
+                            if !task.status.is_terminal() && task.status != TaskStatus::Blocked {
+                                let _ = self.transition_task_status(
+                                    &task,
+                                    TaskStatus::Blocked,
+                                    TaskStatePatch {
+                                        task_id: task.task_id.clone(),
+                                        status: TaskStatus::Blocked,
+                                        attempt_count: None,
+                                        latest_run_id: None,
+                                        latest_evaluation_id: None,
+                                        latest_validation_report_id: None,
+                                        blocked_reason: Some(Some(reason.clone())),
+                                        last_error_code: None,
+                                        last_error_message: None,
+                                        now_utc: ts.clone(),
+                                    },
+                                )?;
+                            }
+                            let _ = self.transition_mission_status(
+                                ctx,
+                                &mission,
+                                MissionStatus::Blocked,
+                                Some(&reason),
+                                MissionStatePatch {
+                                    mission_id: mission.mission_id.clone(),
+                                    expected_version: Some(mission.version),
+                                    status: MissionStatus::Blocked,
+                                    plan_hash: None,
+                                    plan_frozen_at: None,
+                                    retries_used: None,
+                                    active_task_id: Some(Some(task.task_id.clone())),
+                                    pause_requested: None,
+                                    paused_from_status: None,
+                                    blocked_reason: Some(Some(reason.clone())),
+                                    last_error_code: None,
+                                    last_error_message: None,
+                                    fencing_token: None,
+                                    started_at: None,
+                                    completed_at: None,
+                                    now_utc: ts,
+                                },
+                            )?;
+                        }
+                        break;
+                    }
+                    SequentialTaskRunStatus::RunningAgent
+                    | SequentialTaskRunStatus::ValidatingHarness
+                    | SequentialTaskRunStatus::RunningTest
+                    | SequentialTaskRunStatus::WaitingCommitApproval
+                    | SequentialTaskRunStatus::Committing => {
+                        let ts = UtcTimestamp::now().to_rfc3339_utc();
+                        let reason = format!(
+                            "Active sequential run {} is in state {:?}; run recovery before advancing",
+                            active_seq.exec_id, active_seq.status
+                        );
+                        if !task.status.is_terminal() && task.status != TaskStatus::Blocked {
+                            let _ = self.transition_task_status(
+                                &task,
+                                TaskStatus::Blocked,
+                                TaskStatePatch {
+                                    task_id: task.task_id.clone(),
+                                    status: TaskStatus::Blocked,
+                                    attempt_count: None,
+                                    latest_run_id: None,
+                                    latest_evaluation_id: None,
+                                    latest_validation_report_id: None,
+                                    blocked_reason: Some(Some(reason.clone())),
+                                    last_error_code: None,
+                                    last_error_message: None,
+                                    now_utc: ts.clone(),
+                                },
+                            )?;
+                        }
+                        if mission.status != MissionStatus::Blocked {
+                            let _ = self.transition_mission_status(
+                                ctx,
+                                &mission,
+                                MissionStatus::Blocked,
+                                Some(&reason),
+                                MissionStatePatch {
+                                    mission_id: mission.mission_id.clone(),
+                                    expected_version: Some(mission.version),
+                                    status: MissionStatus::Blocked,
+                                    plan_hash: None,
+                                    plan_frozen_at: None,
+                                    retries_used: None,
+                                    active_task_id: Some(Some(task.task_id.clone())),
+                                    pause_requested: None,
+                                    paused_from_status: None,
+                                    blocked_reason: Some(Some(reason.clone())),
+                                    last_error_code: None,
+                                    last_error_message: None,
+                                    fencing_token: None,
+                                    started_at: None,
+                                    completed_at: None,
+                                    now_utc: ts,
+                                },
+                            )?;
+                        }
+                        self.emit_loop_event(
+                            ctx,
+                            &mission.project_id,
+                            "RecoveryRequiredDetected",
+                            mission.mission_id.as_str(),
+                            &json!({
+                                "mission_id": mission.mission_id,
+                                "task_id": task.task_id,
+                                "exec_id": active_seq.exec_id,
+                                "reason": reason,
+                            }),
+                        );
+                        break;
+                    }
+                    SequentialTaskRunStatus::Completed
+                    | SequentialTaskRunStatus::Failed
+                    | SequentialTaskRunStatus::Cancelled => {}
+                }
+            }
 
             // Check if an active attempt already exists on this task (crash / approval wait / anti-duplication guard).
             let attempts = self.storage.list_task_attempts_for_task(&task.task_id)?;
@@ -1990,16 +2185,75 @@ impl PlatformApp {
                     })?;
             }
 
-            let graph_path = task
-                .graph_path
-                .clone()
-                .ok_or_else(|| AppError::ValidationFailed {
-                    message: format!(
-                        "Task {} ({}) has no bound Graph Definition path",
-                        task.task_id, task.title
-                    ),
-                    diagnostics: vec![],
-                })?;
+            let Some(graph_path) = task.graph_path.clone() else {
+                let next_attempt_no = task.attempt_count + 1;
+                if next_attempt_no > task.max_attempts {
+                    let ts = UtcTimestamp::now().to_rfc3339_utc();
+                    let msg = format!(
+                        "Task {} exceeded max_attempts ({}/{})",
+                        task.task_id, task.attempt_count, task.max_attempts
+                    );
+                    let _ = self.transition_task_status(
+                        &task,
+                        TaskStatus::Failed,
+                        TaskStatePatch {
+                            task_id: task.task_id.clone(),
+                            status: TaskStatus::Failed,
+                            attempt_count: None,
+                            latest_run_id: None,
+                            latest_evaluation_id: None,
+                            latest_validation_report_id: None,
+                            blocked_reason: None,
+                            last_error_code: Some(Some("RETRY_BUDGET_EXHAUSTED".to_string())),
+                            last_error_message: Some(Some(msg.clone())),
+                            now_utc: ts.clone(),
+                        },
+                    )?;
+                    let _ = self.transition_mission_status(
+                        ctx,
+                        &mission,
+                        MissionStatus::Failed,
+                        Some(&msg),
+                        MissionStatePatch {
+                            mission_id: mission.mission_id.clone(),
+                            expected_version: Some(mission.version),
+                            status: MissionStatus::Failed,
+                            plan_hash: None,
+                            plan_frozen_at: None,
+                            retries_used: None,
+                            active_task_id: Some(None),
+                            pause_requested: None,
+                            paused_from_status: None,
+                            blocked_reason: None,
+                            last_error_code: Some(Some("RETRY_BUDGET_EXHAUSTED".to_string())),
+                            last_error_message: Some(Some(msg.clone())),
+                            fencing_token: None,
+                            started_at: None,
+                            completed_at: Some(Some(ts.clone())),
+                            now_utc: ts,
+                        },
+                    )?;
+                    self.emit_loop_event(
+                        ctx,
+                        &mission.project_id,
+                        "TaskFailed",
+                        task.task_id.as_str(),
+                        &json!({
+                            "mission_id": mission.mission_id,
+                            "task_id": task.task_id,
+                            "reason": msg,
+                        }),
+                    );
+                    break;
+                }
+                let _ = self.prepare_sequential_task_approval(
+                    ctx,
+                    &mut mission,
+                    &task,
+                    next_attempt_no,
+                )?;
+                break;
+            };
 
             // Re-verify graph digest against bound pin before executing.
             let pre_check = self.validate_graph_definition_impl(
@@ -3358,6 +3612,108 @@ impl PlatformApp {
                 });
             }
 
+            // Check any active sequential task run before resuming.
+            let active_seq = self
+                .list_sequential_task_runs_if_ready(Some(mission_id), None)?
+                .into_iter()
+                .find(|r| r.is_active);
+            if let Some(seq) = active_seq {
+                let task = self.require_task(&seq.task_id)?;
+                if seq.status == SequentialTaskRunStatus::WaitingApproval {
+                    let approval_id = seq
+                        .approval_id
+                        .clone()
+                        .ok_or_else(|| AppError::ApprovalError {
+                            message: format!(
+                                "Sequential run {} is WaitingApproval without a SourceApproval",
+                                seq.exec_id
+                            ),
+                        })?;
+                    let approval = self.get_source_approval_impl(ctx, &approval_id)?;
+                    match approval.status {
+                        ApprovalRequestStatus::Pending => {
+                            return Err(AppError::ApprovalError {
+                                message: format!(
+                                    "SourceApproval {} for sequential run {} is Pending; explicit approval is required before resuming Mission {}",
+                                    approval.approval_id, seq.exec_id, mission_id
+                                ),
+                            });
+                        }
+                        ApprovalRequestStatus::Approved => {
+                            self.verify_source_approval_live_binding(&approval)?;
+                            let ts = UtcTimestamp::now().to_rfc3339_utc();
+                            let _ = self.storage.update_sequential_task_run(
+                                &SequentialTaskRunPatch {
+                                    exec_id: seq.exec_id.clone(),
+                                    status: SequentialTaskRunStatus::Approved,
+                                    is_active: Some(true),
+                                    approval_id: None,
+                                    commit_approval_id: None,
+                                    agent_exec_id: None,
+                                    test_exec_id: None,
+                                    post_agent_validation_status: None,
+                                    post_agent_validation_digest: None,
+                                    commit_sha: None,
+                                    error_code: None,
+                                    error_message: None,
+                                    finished_at: None,
+                                    now_utc: ts,
+                                },
+                            )?;
+                        }
+                        ApprovalRequestStatus::Rejected
+                        | ApprovalRequestStatus::Expired
+                        | ApprovalRequestStatus::Cancelled => {
+                            let ts = UtcTimestamp::now().to_rfc3339_utc();
+                            let _ = self.storage.update_sequential_task_run(
+                                &SequentialTaskRunPatch {
+                                    exec_id: seq.exec_id.clone(),
+                                    status: SequentialTaskRunStatus::Cancelled,
+                                    is_active: Some(false),
+                                    approval_id: None,
+                                    commit_approval_id: None,
+                                    agent_exec_id: None,
+                                    test_exec_id: None,
+                                    post_agent_validation_status: None,
+                                    post_agent_validation_digest: None,
+                                    commit_sha: None,
+                                    error_code: Some(Some("APPROVAL_DENIED".to_string())),
+                                    error_message: Some(Some(format!(
+                                        "source approval {} is {:?}",
+                                        approval.approval_id, approval.status
+                                    ))),
+                                    finished_at: Some(Some(ts.clone())),
+                                    now_utc: ts,
+                                },
+                            )?;
+                            self.record_seq_failure(
+                                ctx,
+                                &mut mission,
+                                &task,
+                                seq.attempt_no,
+                                "APPROVAL_DENIED",
+                                &format!("source approval '{}' was denied", approval.approval_id),
+                                false,
+                                None,
+                                None,
+                            )?;
+                            return self.get_mission_impl(ctx, mission_id);
+                        }
+                    }
+                } else if matches!(
+                    seq.status,
+                    SequentialTaskRunStatus::NeedsIntervention
+                ) {
+                    return Err(AppError::Conflict {
+                        kind: "NEEDS_INTERVENTION".to_string(),
+                        message: format!(
+                            "Sequential run {} requires recovery or explicit retry before Mission {} can resume",
+                            seq.exec_id, mission_id
+                        ),
+                    });
+                }
+            }
+
             // Check any active TaskAttempt before resuming.
             let attempts = self.storage.list_task_attempts_for_mission(mission_id)?;
             if let Some(active) = attempts.iter().find(|a| a.is_active).cloned() {
@@ -3981,8 +4337,43 @@ impl PlatformApp {
                     return Err(err);
                 }
 
-                // Step C: All run locks verified; mark non-terminal Tasks and Mission Cancelled.
+                // Step C: All run locks verified; cancel active sequential runs & jobs, then mark non-terminal Tasks and Mission Cancelled.
                 let step_c_ts = UtcTimestamp::now().to_rfc3339_utc();
+                if let Ok(jobs) = self.storage.list_async_jobs(Some(mission_id)) {
+                    let guard = self
+                        .active_job_cancels
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for j in &jobs {
+                        if let Some(flag) = guard.get(j.job_id.as_str()) {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }
+                if let Ok(seq_runs) = self.storage.list_sequential_task_runs(Some(mission_id), None) {
+                    for sr in seq_runs {
+                        if !sr.status.is_terminal() {
+                            let _ = self.storage.update_sequential_task_run(
+                                &SequentialTaskRunPatch {
+                                    exec_id: sr.exec_id.clone(),
+                                    status: SequentialTaskRunStatus::Cancelled,
+                                    is_active: Some(false),
+                                    approval_id: None,
+                                    commit_approval_id: None,
+                                    agent_exec_id: None,
+                                    test_exec_id: None,
+                                    post_agent_validation_status: None,
+                                    post_agent_validation_digest: None,
+                                    commit_sha: None,
+                                    error_code: Some(Some("Cancelled".to_string())),
+                                    error_message: Some(Some("Mission cancelled".to_string())),
+                                    finished_at: Some(Some(step_c_ts.clone())),
+                                    now_utc: step_c_ts.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
                 for t in &final_tasks {
                     if !t.status.is_terminal() {
                         let _ = self.transition_task_status(
@@ -4118,6 +4509,70 @@ impl PlatformApp {
                 att.validation_status == Some(ValidationStatus::Fail),
             );
             assess_retry_safety(&ev)
+        } else if task.graph_path.is_none() {
+            let seq_runs =
+                self.list_sequential_task_runs_if_ready(Some(&mission.mission_id), Some(task_id))?;
+            if let Some(last_seq) = seq_runs.last() {
+                match last_seq.status {
+                    SequentialTaskRunStatus::Failed => {
+                        if last_seq.error_code.as_deref() == Some("APPROVAL_DENIED") {
+                            RetrySafetyAssessment {
+                                decision: RetrySafetyDecision::RequiresIntervention,
+                                reason_code: "SEQUENTIAL_APPROVAL_DENIED".to_string(),
+                                reason: "Sequential Task source approval was denied".to_string(),
+                                non_idempotent_effect_observed: false,
+                                incomplete_non_idempotent_intent_observed: false,
+                            }
+                        } else {
+                            RetrySafetyAssessment {
+                                decision: RetrySafetyDecision::SafeToRetry,
+                                reason_code: "SAFE_SEQUENTIAL_RETRY".to_string(),
+                                reason: format!(
+                                    "Failed sequential run {} is eligible for explicit retry with fresh approval",
+                                    last_seq.exec_id
+                                ),
+                                non_idempotent_effect_observed: false,
+                                incomplete_non_idempotent_intent_observed: false,
+                            }
+                        }
+                    }
+                    SequentialTaskRunStatus::NeedsIntervention => RetrySafetyAssessment {
+                        decision: RetrySafetyDecision::RequiresIntervention,
+                        reason_code: "SEQUENTIAL_NEEDS_INTERVENTION".to_string(),
+                        reason: format!(
+                            "Sequential run {} stopped in state {:?}",
+                            last_seq.exec_id, last_seq.status
+                        ),
+                        non_idempotent_effect_observed: false,
+                        incomplete_non_idempotent_intent_observed: true,
+                    },
+                    SequentialTaskRunStatus::Completed => RetrySafetyAssessment {
+                        decision: RetrySafetyDecision::NotRetryable,
+                        reason_code: "SEQUENTIAL_ALREADY_COMPLETED".to_string(),
+                        reason: "Sequential Task already completed".to_string(),
+                        non_idempotent_effect_observed: false,
+                        incomplete_non_idempotent_intent_observed: false,
+                    },
+                    _ => RetrySafetyAssessment {
+                        decision: RetrySafetyDecision::RequiresIntervention,
+                        reason_code: "SEQUENTIAL_RUN_ACTIVE".to_string(),
+                        reason: format!(
+                            "Sequential run {} is in state {:?}",
+                            last_seq.exec_id, last_seq.status
+                        ),
+                        non_idempotent_effect_observed: false,
+                        incomplete_non_idempotent_intent_observed: false,
+                    },
+                }
+            } else {
+                RetrySafetyAssessment {
+                    decision: RetrySafetyDecision::NotRetryable,
+                    reason_code: "NOT_RETRYABLE_NO_PRIOR_ATTEMPT".to_string(),
+                    reason: "Task has no prior execution attempt to retry".to_string(),
+                    non_idempotent_effect_observed: false,
+                    incomplete_non_idempotent_intent_observed: false,
+                }
+            }
         } else {
             RetrySafetyAssessment {
                 decision: RetrySafetyDecision::NotRetryable,
@@ -4307,6 +4762,39 @@ impl PlatformApp {
                     completed_at: None,
                     now_utc: ts,
                 })?;
+            } else if matches!(
+                mission.status,
+                MissionStatus::Blocked | MissionStatus::Retrying
+            ) {
+                let reason = if retry_already_charged {
+                    "Resuming already-approved safe retry"
+                } else {
+                    "Explicit safe retry requested"
+                };
+                let _ = self.transition_mission_status(
+                    ctx,
+                    &mission,
+                    MissionStatus::Executing,
+                    Some(reason),
+                    MissionStatePatch {
+                        mission_id: mission.mission_id.clone(),
+                        expected_version: Some(mission.version),
+                        status: MissionStatus::Executing,
+                        plan_hash: None,
+                        plan_frozen_at: None,
+                        retries_used: retries_used_patch,
+                        active_task_id: Some(Some(task.task_id.clone())),
+                        pause_requested: Some(false),
+                        paused_from_status: Some(None),
+                        blocked_reason: Some(None),
+                        last_error_code: None,
+                        last_error_message: None,
+                        fencing_token: Some(lock.fencing_token),
+                        started_at: None,
+                        completed_at: None,
+                        now_utc: ts,
+                    },
+                )?;
             } else {
                 let reason = if retry_already_charged {
                     "Resuming already-approved safe retry"
@@ -4516,16 +5004,53 @@ impl PlatformApp {
                         rs.reason,
                     ),
                 }
-            } else if m.status == MissionStatus::Paused {
-                (
-                    "Paused".to_string(),
-                    "Mission is cooperatively paused".to_string(),
-                )
             } else {
-                (
-                    "SafeToResumeLoop".to_string(),
-                    format!("Mission {:?} can resume deterministic execution", m.status),
-                )
+                let seq_runs =
+                    self.list_sequential_task_runs_if_ready(Some(&m.mission_id), None)?;
+                if let Some(active_seq) = seq_runs.into_iter().find(|r| r.is_active) {
+                    match active_seq.status {
+                        SequentialTaskRunStatus::WaitingApproval => (
+                            "WaitingApproval".to_string(),
+                            format!(
+                                "Sequential Task {} run {} is WaitingApproval",
+                                active_seq.task_id, active_seq.exec_id
+                            ),
+                        ),
+                        SequentialTaskRunStatus::NeedsIntervention
+                        | SequentialTaskRunStatus::RunningAgent
+                        | SequentialTaskRunStatus::ValidatingHarness
+                        | SequentialTaskRunStatus::RunningTest
+                        | SequentialTaskRunStatus::WaitingCommitApproval
+                        | SequentialTaskRunStatus::Committing => (
+                            "NeedsIntervention".to_string(),
+                            format!(
+                                "Sequential run {} was in state {:?} before daemon restart; review workspace diff/test state before retrying",
+                                active_seq.exec_id, active_seq.status
+                            ),
+                        ),
+                        SequentialTaskRunStatus::Approved => (
+                            "SafeToResumeLoop".to_string(),
+                            format!(
+                                "Approved sequential run {} can resume execution",
+                                active_seq.exec_id
+                            ),
+                        ),
+                        _ => (
+                            "SafeToResumeLoop".to_string(),
+                            format!("Mission {:?} can resume deterministic execution", m.status),
+                        ),
+                    }
+                } else if m.status == MissionStatus::Paused {
+                    (
+                        "Paused".to_string(),
+                        "Mission is cooperatively paused".to_string(),
+                    )
+                } else {
+                    (
+                        "SafeToResumeLoop".to_string(),
+                        format!("Mission {:?} can resume deterministic execution", m.status),
+                    )
+                }
             };
 
             candidates.push(MissionRecoveryCandidate {
@@ -4714,6 +5239,93 @@ impl PlatformApp {
                         );
                     }
                     return self.get_mission_impl(ctx, mission_id);
+                }
+            } else {
+                let seq_runs = self.list_sequential_task_runs_if_ready(Some(mission_id), None)?;
+                if let Some(active_seq) = seq_runs.into_iter().find(|r| r.is_active) {
+                    if matches!(
+                        active_seq.status,
+                        SequentialTaskRunStatus::RunningAgent
+                            | SequentialTaskRunStatus::ValidatingHarness
+                            | SequentialTaskRunStatus::RunningTest
+                            | SequentialTaskRunStatus::WaitingCommitApproval
+                            | SequentialTaskRunStatus::Committing
+                            | SequentialTaskRunStatus::NeedsIntervention
+                    ) {
+                        let ts = UtcTimestamp::now().to_rfc3339_utc();
+                        let updated_seq = self.storage.update_sequential_task_run(
+                            &SequentialTaskRunPatch {
+                                exec_id: active_seq.exec_id.clone(),
+                                status: SequentialTaskRunStatus::NeedsIntervention,
+                                is_active: Some(true),
+                                approval_id: None,
+                                commit_approval_id: None,
+                                agent_exec_id: None,
+                                test_exec_id: None,
+                                post_agent_validation_status: None,
+                                post_agent_validation_digest: None,
+                                commit_sha: None,
+                                error_code: Some(Some("INTERRUPTED_RECOVERY".to_string())),
+                                error_message: Some(Some(
+                                    "Interrupted sequential run marked NeedsIntervention during recovery"
+                                        .to_string(),
+                                )),
+                                finished_at: None,
+                                now_utc: ts.clone(),
+                            },
+                        )?;
+                        if let Ok(task) = self.require_task(&updated_seq.task_id) {
+                            let reason = format!(
+                                "Sequential run {} interrupted; inspect workspace and retry or cancel",
+                                updated_seq.exec_id
+                            );
+                            if !task.status.is_terminal() && task.status != TaskStatus::Blocked {
+                                let _ = self.transition_task_status(
+                                    &task,
+                                    TaskStatus::Blocked,
+                                    TaskStatePatch {
+                                        task_id: task.task_id.clone(),
+                                        status: TaskStatus::Blocked,
+                                        attempt_count: None,
+                                        latest_run_id: None,
+                                        latest_evaluation_id: None,
+                                        latest_validation_report_id: None,
+                                        blocked_reason: Some(Some(reason.clone())),
+                                        last_error_code: Some(Some("INTERRUPTED_RECOVERY".to_string())),
+                                        last_error_message: Some(Some(reason.clone())),
+                                        now_utc: ts.clone(),
+                                    },
+                                );
+                            }
+                            if mission.status != MissionStatus::Blocked {
+                                let _ = self.transition_mission_status(
+                                    ctx,
+                                    &mission,
+                                    MissionStatus::Blocked,
+                                    Some(&reason),
+                                    MissionStatePatch {
+                                        mission_id: mission.mission_id.clone(),
+                                        expected_version: Some(mission.version),
+                                        status: MissionStatus::Blocked,
+                                        plan_hash: None,
+                                        plan_frozen_at: None,
+                                        retries_used: None,
+                                        active_task_id: Some(Some(task.task_id.clone())),
+                                        pause_requested: None,
+                                        paused_from_status: None,
+                                        blocked_reason: Some(Some(reason.clone())),
+                                        last_error_code: Some(Some("INTERRUPTED_RECOVERY".to_string())),
+                                        last_error_message: None,
+                                        fencing_token: None,
+                                        started_at: None,
+                                        completed_at: None,
+                                        now_utc: ts,
+                                    },
+                                );
+                            }
+                        }
+                        return self.get_mission_impl(ctx, mission_id);
+                    }
                 }
             }
 
